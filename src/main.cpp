@@ -28,6 +28,7 @@
 #include <esp_system.h>
 #include <XPT2046_Touchscreen.h>
 #include "LGFX_028.h"   // NEW 028 unit: ILI9342 (the GitHub unit)
+#include "symbols.h"   // v197N: APRS standard symbol glyphs (16x16, aprs.fi set; ported from JC543 v23-v28)
 #include "config.h"
 #include "maps_data.h"   // embedded 4-bit grayscale maps (no SD card needed)
 
@@ -2979,6 +2980,8 @@ static int16_t snapLabelW[MAX_STATIONS];   // label width as drawn (ghost fix)
 static bool snapUsed[MAX_STATIONS] = {};
 static int snapSelected = -2;
 static char snapCall[MAX_STATIONS][20] = {};   // callsign as drawn (v78)
+static char snapSymT[MAX_STATIONS] = {};   // v197N: symbol table as drawn
+static char snapSymC[MAX_STATIONS] = {};   // v197N: symbol code as drawn
 // v184N: the trail as drawn (erase box + change detection)
 static uint8_t snapTrailCntD[MAX_STATIONS] = {};   // in-window points drawn (0 = no trail)
 static uint32_t snapTrailOldest[MAX_STATIONS] = {};
@@ -3011,13 +3014,23 @@ static void drawHomeMarker() {
   }
 }
 
+// v197N: APRS standard symbol glyph for a station (16x16,
+// symbols.h). Primary table for '\\', alternate for '/' and
+// for overlay tables (the overlay character is not drawn).
+// nullptr when the code is outside '!'..'~' - the caller
+// falls back to the plain circle/triangle marker.
+static const uint16_t* aprsSymbolGlyph(char table, char code) {
+  if (code < '!' || code > '~') return nullptr;
+  return (table == '\\') ? APRS_SYM_PRIMARY[code - '!'] : APRS_SYM_ALT[code - '!'];
+}
+
 static void drawStations() {
   int px, py;
   uint32_t nowMs = millis();
   for (int i = 0; i < MAX_STATIONS; i++) {
     if (!stations[i].used) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }
     if (!geoToPx(stations[i].lat, stations[i].lon, px, py)) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }
-    if (py < BAR_H + 4) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }
+    if (py < BAR_H + 9) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }   // v197N: icon + frame must not paint over the bar
     if (px < 0 || px >= 320) { snapUsed[i] = false; snapTrailCntD[i] = 0; snapMoving[i] = false; continue; }   // label would float marker-less
     bool sel = (i == selected);
     // v184N: a station with a live track (>= 2 points, >= 100 m of
@@ -3033,13 +3046,16 @@ static void drawStations() {
     if (skipUnchanged && snapUsed[i] && px == snapPx[i] && py == snapPy[i] &&
         sel == (snapSelected == i) && !strcmp(snapCall[i], stations[i].call) &&
         snapMoving[i] == moving && snapTrailCntD[i] == (moving ? tCnt : 0) &&
-        snapTrailOldest[i] == tOld && snapTrailNewest[i] == tNew)
+        snapTrailOldest[i] == tOld && snapTrailNewest[i] == tNew &&
+        snapSymT[i] == stations[i].symTable && snapSymC[i] == stations[i].symCode)
       continue;
     snapUsed[i] = true; snapPx[i] = px; snapPy[i] = py;
-    snapLabelW[i] = (int16_t)((int)strlen(stations[i].call) * 6 + 16);
+    snapLabelW[i] = (int16_t)((int)strlen(stations[i].call) * 6 + 19);   // v197N: label starts at px+10 (icon is 16 wide)
     strncpy(snapCall[i], stations[i].call, sizeof(snapCall[i]) - 1);
     snapCall[i][sizeof(snapCall[i]) - 1] = 0;
     snapMoving[i] = moving;
+    snapSymT[i] = stations[i].symTable;
+    snapSymC[i] = stations[i].symCode;
     snapTrailCntD[i] = moving ? (uint8_t)tCnt : 0;
     snapTrailOldest[i] = tOld; snapTrailNewest[i] = tNew;
     uint16_t dot = sel ? TFT_YELLOW : (moving ? TFT_RED : TFT_ORANGE);
@@ -3065,8 +3081,18 @@ static void drawStations() {
       if (bx0 > bx1) { bx0 = px - 2; bx1 = px + 2; by0 = py - 2; by1 = py + 2; }
       snapTrailBox[i][0] = (int16_t)bx0; snapTrailBox[i][1] = (int16_t)by0;
       snapTrailBox[i][2] = (int16_t)bx1; snapTrailBox[i][3] = (int16_t)by1;
-      // AIS-style triangle pointing along the course (same geometry
-      // as the underway ships)
+      // (trail only - the marker itself is drawn below)
+    }
+    const uint16_t* glyph = aprsSymbolGlyph(stations[i].symTable, stations[i].symCode);
+    if (glyph) {
+      // v197N: APRS standard symbol icon (16x16, symbols.h)
+      // instead of the circle/triangle. Selection is a yellow
+      // frame around the icon (the label also turns yellow).
+      G->pushImage(px - 8, py - 8, APRS_SYM_W, APRS_SYM_H, glyph, APRS_SYM_TRANSP);
+      if (sel) G->drawRect(px - 9, py - 9, 18, 18, TFT_YELLOW);
+    } else if (moving) {
+      // fallback (no valid symbol code): AIS-style triangle
+      // pointing along the course (same geometry as the ships)
       int brg = trailBearing(i, nowMs);
       if (brg < 0) brg = stations[i].course >= 0 ? stations[i].course : 0;
       float r = brg * (float)DEG_TO_RAD;
@@ -3090,11 +3116,11 @@ static void drawStations() {
     // label with a full black halo so it reads on any map colour
     G->setFont(&fonts::Font0);
     G->setTextColor(TFT_BLACK);
-    G->setCursor(px + 6, py - 5); G->print(stations[i].call);
-    G->setCursor(px + 8, py - 5); G->print(stations[i].call);
-    G->setCursor(px + 7, py - 6); G->print(stations[i].call);
-    G->setCursor(px + 7, py - 4); G->print(stations[i].call);
-    G->setCursor(px + 7, py - 5);
+    G->setCursor(px + 9, py - 5); G->print(stations[i].call);
+    G->setCursor(px + 11, py - 5); G->print(stations[i].call);
+    G->setCursor(px + 10, py - 6); G->print(stations[i].call);
+    G->setCursor(px + 10, py - 4); G->print(stations[i].call);
+    G->setCursor(px + 10, py - 5);
     G->setTextColor(dot);
     G->print(stations[i].call);
   }
@@ -3607,9 +3633,10 @@ static void repairMovedObjects() {
   for (int i = 0; i < MAX_STATIONS; i++) {
     if (!snapUsed[i]) continue;
     bool same = stations[i].used && geoToPx(stations[i].lat, stations[i].lon, px, py) &&
-                py >= BAR_H + 4 && px == snapPx[i] && py == snapPy[i] &&
+                py >= BAR_H + 9 && px == snapPx[i] && py == snapPy[i] &&
                 i != selected && i != snapSelected &&
-                !strcmp(snapCall[i], stations[i].call);   // v78: slot reused by another call
+                !strcmp(snapCall[i], stations[i].call) &&   // v78: slot reused by another call
+                snapSymT[i] == stations[i].symTable && snapSymC[i] == stations[i].symCode;   // v197N: symbol as drawn
     // v184N: a drawn trail whose points changed (new point, expiry,
     // station gone) must be repainted even when the marker is same.
     bool trailStale = snapTrailCntD[i] >= 2 &&
@@ -4043,7 +4070,21 @@ static void upsert(Station& st) {
 // table is kept in NVS with real (NTP) timestamps; APRS-IS then keeps
 // it live as before. (aprs.fi's API cannot replace this: it only
 // answers per-callsign lookups, with no area search.)
-struct PersistStation {          // v41: slimmer record (104 B)
+struct PersistStation {          // v197N: + symbol fields (108 B)
+  char call[16];
+  float lat, lon;
+  int16_t course, speedKt;
+  int32_t altFt;
+  uint8_t hasAlt;
+  char comment[40];
+  char via[24];
+  uint32_t lastUnix;
+  char symTable, symCode;   // v197N: was missing - stations restored
+                            // at boot kept the default symbol ('/',' '),
+                            // so they stayed circle markers until a
+                            // fresh beacon arrived (JC543 v25 fix).
+};
+struct PersistStationV2 {        // v41-v196N layout (104 B), for migration
   char call[16];
   float lat, lon;
   int16_t course, speedKt;
@@ -4070,7 +4111,10 @@ static bool ntpStarted = false, stRestored = false;
 static void saveStations() {
   time_t t = time(nullptr);
   if (t < 1700000000) return;
-  static PersistStation buf[MAX_STATIONS];
+  // v197N: heap, not a static - the 108-byte records pushed
+  // .dram0.bss over its limit (byte-accessed: INTERNAL|DMA).
+  PersistStation* buf = (PersistStation*)heap_caps_malloc(MAX_STATIONS * sizeof(PersistStation), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  if (!buf) return;
   int n = 0;
   uint32_t nowM = millis();
   for (int i = 0; i < MAX_STATIONS; i++) {
@@ -4088,6 +4132,8 @@ static void saveStations() {
     strncpy(p.via, stations[i].via, sizeof(p.via) - 1);
     p.lastUnix = stations[i].lastUnix ? stations[i].lastUnix
                                       : (uint32_t)t - (nowM - stations[i].lastMs) / 1000;
+    p.symTable = stations[i].symTable;
+    p.symCode = stations[i].symCode;
   }
   if (n > MAX_PERSIST) {   // keep the freshest ones (blob stays ~6 KB)
     for (int i = 0; i < MAX_PERSIST; i++) {
@@ -4124,6 +4170,7 @@ static void saveStations() {
   pr.putInt("count", ok ? n : 0);
   if (ok && n) Serial.printf("persist: saved %d stations in %d chunks\n", n, nch);
   pr.end();
+  free(buf);
 }
 
 static void restoreStations() {
@@ -4133,25 +4180,56 @@ static void restoreStations() {
   pr.begin("aprsst", true);
   int n = pr.getInt("count", 0);
   if (n <= 0 || n > MAX_STATIONS) { Serial.printf("persist: no data (count %d)\n", n); pr.end(); return; }
-  static PersistStation buf[MAX_STATIONS];
+  PersistStation* buf = (PersistStation*)heap_caps_malloc(MAX_STATIONS * sizeof(PersistStation), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);   // v197N: heap (BSS limit)
+  if (!buf) { pr.end(); return; }
   // v73: chunked layout t0..t6 (8 stations each) first; fall back to the
   // old single "tbl" blob (incl. v35-v40 records) when no chunks exist.
   if (pr.getBytesLength("t0") > 0) {
     int gotN = 0;
     const int CH = 8;
+    // v197N: chunks saved before v197N hold 104-byte records
+    // (PersistStationV2, no symbol). Detect them by the first
+    // chunk's length and convert; the symbol stays unknown
+    // (circle marker) until the station beacons again.
+    int cn0 = min(CH, n);
+    bool oldRec = pr.getBytesLength("t0") == (size_t)(cn0 * (int)sizeof(PersistStationV2)) &&
+                  sizeof(PersistStationV2) != sizeof(PersistStation);
+    PersistStationV2* buf2 = nullptr;
+    if (oldRec) buf2 = (PersistStationV2*)heap_caps_malloc(n * sizeof(PersistStationV2), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (oldRec && !buf2) { Serial.println("persist: no heap for v2 convert"); free(buf); pr.end(); return; }
     for (int c = 0; c * CH < n; c++) {
       char key[4]; snprintf(key, sizeof(key), "t%d", c);
       int cn = min(CH, n - c * CH);
-      size_t got = pr.getBytes(key, buf + c * CH, cn * sizeof(PersistStation));
-      if (got != (size_t)(cn * sizeof(PersistStation))) {
-        Serial.printf("persist: chunk %d short read %u/%u\n", c, (unsigned)got,
-                      (unsigned)(cn * sizeof(PersistStation)));
+      size_t got;
+      if (oldRec) {
+        got = pr.getBytes(key, buf2 + c * CH, cn * sizeof(PersistStationV2));
+        if (got == (size_t)(cn * sizeof(PersistStationV2))) {
+          for (int k = 0; k < cn; k++) {
+            PersistStation& p = buf[c * CH + k];
+            const PersistStationV2& q = buf2[c * CH + k];
+            memset(&p, 0, sizeof(p));
+            strncpy(p.call, q.call, sizeof(p.call) - 1);
+            p.lat = q.lat; p.lon = q.lon;
+            p.course = q.course; p.speedKt = q.speedKt;
+            p.altFt = q.altFt; p.hasAlt = q.hasAlt;
+            strncpy(p.comment, q.comment, sizeof(p.comment) - 1);
+            strncpy(p.via, q.via, sizeof(p.via) - 1);
+            p.lastUnix = q.lastUnix;
+            p.symTable = '/'; p.symCode = 0;   // not stored before v197N
+          }
+        }
+      } else {
+        got = pr.getBytes(key, buf + c * CH, cn * sizeof(PersistStation));
+      }
+      if (got != (size_t)(cn * (oldRec ? sizeof(PersistStationV2) : sizeof(PersistStation)))) {
+        Serial.printf("persist: chunk %d short read %u\n", c, (unsigned)got);
         break;
       }
       gotN += cn;
     }
+    if (buf2) free(buf2);
     n = gotN;
-    if (!n) { Serial.println("persist: no chunk data"); pr.end(); return; }
+    if (!n) { Serial.println("persist: no chunk data"); free(buf); pr.end(); return; }
   } else {
     size_t got = pr.getBytes("tbl", buf, n * sizeof(PersistStation));
     if (got != (size_t)(n * sizeof(PersistStation))) {
@@ -4178,6 +4256,7 @@ static void restoreStations() {
         Serial.printf("persist: size mismatch (count %d, got %u/%u)\n",
                       n, (unsigned)got, (unsigned)got1);
         free(buf1);
+        free(buf);
         pr.end();
         return;
       }
@@ -4199,6 +4278,8 @@ static void restoreStations() {
     st.speedKt = buf[i].speedKt;
     st.hasAlt = buf[i].hasAlt != 0;
     st.altFt = buf[i].altFt;
+    st.symTable = buf[i].symTable ? buf[i].symTable : '/';   // v197N
+    st.symCode = buf[i].symCode;                             // v197N (0 = unknown)
     strncpy(st.comment, buf[i].comment, sizeof(st.comment) - 1);
     strncpy(st.via, buf[i].via, sizeof(st.via) - 1);
     st.lastUnix = buf[i].lastUnix;
@@ -4208,6 +4289,7 @@ static void restoreStations() {
     stations[findSlot(st.call)] = st;
     added++;
   }
+  free(buf);
   if (added) {
     stationsDirty = true;
     Serial.printf("restored %d stations\n", added);
@@ -4819,13 +4901,16 @@ static void touchLoop() {
   handleTouch(mx, my);
 }
 
-// ---- v195N: on-demand LAN portal (BOOT long-press, S3 v24 port) ---
+// ---- v196N: on-demand AP portal (BOOT long-press) ----------------
 // Normal operation runs with the config server and mDNS stopped.
 // Holding BOOT (GPIO0) for 2 s starts the portal and shows this
-// screen; APRS/AIS reception keeps running behind it, touch is
-// ignored while it is up. BOOT 2 s again closes it, and so does
-// 5 min without a page access (handleRoot/save/mapgen refresh
-// portalLastActivityMs). Saving or a map remake reboots as before.
+// screen; reception keeps running behind it, touch is ignored
+// while it is up. BOOT 2 s again closes it. v196N: the portal
+// runs as our own access point, exactly like the first-time
+// setup - the v195N LAN-mode portal never reached the phone -
+// and the 5-min idle auto-off is REMOVED (it kept expiring
+// before the phone got in). Saving or a map remake reboots
+// as before.
 static void drawRuntimePortalScreen() {
   tft.fillScreen(TFT_BLACK);
   tft.setFont(&fonts::Font2);
@@ -4834,30 +4919,41 @@ static void drawRuntimePortalScreen() {
   tft.print("SETUP PORTAL ON");
   tft.setFont(&fonts::Font0);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.setCursor(10, 48);  tft.print("Open in browser:");
-  tft.setCursor(22, 64);  tft.print("http://aprs-map.local");
-  tft.setCursor(22, 80);  tft.printf("or http://%s", WiFi.localIP().toString().c_str());
-  tft.setCursor(10, 110); tft.print("Hold BOOT 2s: close portal");
-  tft.setCursor(10, 126); tft.print("Auto off after 5 min idle");
+  // v196N: AP mode, same as the first-time setup screen.
+  tft.setCursor(10, 48);  tft.print("1. Connect phone Wi-Fi to:");
+  tft.setCursor(22, 64);  tft.print("APRSMap-Setup");
+  tft.setCursor(10, 84);  tft.print("2. Open in browser:");
+  tft.setCursor(22, 100); tft.print("http://192.168.4.1");
+  tft.setCursor(10, 120); tft.print("(setup page may open by itself)");
+  tft.setCursor(10, 146); tft.print("Hold BOOT 2s: close portal");
+  tft.setCursor(10, 162); tft.print("Stays on (no auto off)");
 }
 
 static void startRuntimePortal() {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("setup portal: WiFi not connected, not starting");
-    return;
-  }
+  // v196N: run the portal as our own access point, exactly
+  // like the first-time setup. AP_STA keeps the station
+  // connection (and reception) alive alongside the AP.
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("APRSMap-Setup");
+  dnsServer.start(53, "*", WiFi.softAPIP());
+  portalApMode = true;
   startConfigServer();
   beginMdns();
   runtimePortalActive = true;
   drawRuntimePortalScreen();
-  Serial.printf("setup portal: ON (http://aprs-map.local / http://%s)\n",
-                WiFi.localIP().toString().c_str());
+  Serial.println("setup portal: ON (AP 'APRSMap-Setup', http://192.168.4.1)");
 }
 
 static void stopRuntimePortal() {
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  portalApMode = false;
   stopConfigServer();
   endMdns();
   runtimePortalActive = false;
+  if (WiFi.status() != WL_CONNECTED)
+    WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());   // STA may not survive the mode switch
   fullRedraw = true;
   Serial.println("setup portal: OFF");
 }
@@ -4877,13 +4973,10 @@ static void runtimePortalLoop() {
     bootLowStartMs = 0;
     bootHandled = false;
   }
-  if (runtimePortalActive) {
-    if (WiFi.status() != WL_CONNECTED) stopRuntimePortal();
-    else if (now - portalLastActivityMs > 300000) {
-      Serial.println("setup portal: idle 5 min, auto off");
-      stopRuntimePortal();
-    }
-  }
+  // v196N: no idle auto-off - stays on until BOOT 2 s closes
+  // it. The WiFi-drop stop is gone too - in AP mode the portal
+  // is exactly what fixes a broken STA connection, so it must
+  // survive one.
 }
 
 // ---------------- setup / loop ----------------
@@ -4918,7 +5011,7 @@ void setup() {
   tft.setFont(&fonts::Font2);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setCursor(10, 10);
-  tft.print("APRS Map Viewer 028 v195N");
+  tft.print("APRS Map Viewer 028 v197N");
   // v77 diagnostic: show WHY the previous boot ended, on the splash
   // itself and on serial. The user saw occasional reboots on station
   // taps with NOTHING on the serial port; a panic or watchdog would
@@ -5024,7 +5117,8 @@ static uint32_t lastBarMs = 0, lastPurgeMs = 0, lastSdRetryMs = 0, lastStationRe
 static uint32_t lastMobileDrawMs = 0, lastMobileCheckMs = 0;
 void loop() {
   if (cfgServerRunning) cfgServer.handleClient();   // v195N: only while a portal is up
-  runtimePortalLoop();   // v195N: BOOT 2 s toggles the LAN portal
+  if (runtimePortalActive) dnsServer.processNextRequest();   // v196N: captive DNS for the AP portal
+  runtimePortalLoop();   // v195N: BOOT 2 s toggles the portal
   aprsLoop();
   if (runtimePortalActive) { delay(10); return; }   // portal screen stays up; reception continues
   touchLoop();

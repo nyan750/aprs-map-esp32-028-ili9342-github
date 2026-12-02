@@ -55,6 +55,9 @@ static int cfgScreens = 7;   // v175N: which screens are shown (portal setting)
 static WebServer cfgServer(80);
 static DNSServer dnsServer;
 static bool cfgServerStarted = false;
+static bool cfgServerRunning = false;   // v195N: begin() called (S3 v24 split)
+static bool mdnsRunning = false;        // v195N
+static bool runtimePortalActive = false;   // v195N: BOOT-started LAN portal
 static bool portalApMode = false;
 static uint32_t portalLastActivityMs = 0;   // last portal page access (v75)
 
@@ -118,7 +121,6 @@ static void handleRoot() {
   h += "<label>中心の緯度<input name='lat' value='" + String(latBuf) + "'></label>";
   h += "<label>中心の経度<input name='lon' value='" + String(lonBuf) + "'></label>";
   h += "<label>受信範囲 km<input name='range' type='number' value='" + String(cfgRangeKm) + "'></label>";
-  h += "<label>AIS APIキー (aisstream.io)<input name='aiskey' value='" + htmlEsc(cfgAisKey) + "'></label>";
   // v175N: screen selection (user request) - unselected screens
   // are not shown at all, not even as a tab in the top bar.
   h += "<p style='margin-top:16px;font-weight:bold'>表示する画面</p>";
@@ -153,7 +155,6 @@ static void handleSave() {
     String call = cfgServer.arg("call");
     if (call.length() > 0) p.putString("call", call);
     p.putInt("passcode", cfgServer.arg("passcode").toInt());
-    p.putString("aiskey", cfgServer.arg("aiskey"));
     double la = cfgServer.arg("lat").toDouble();
     double lo = cfgServer.arg("lon").toDouble();
     if (la >= -90 && la <= 90 && lo >= -180 && lo <= 180 && (la != 0 || lo != 0)) {
@@ -208,13 +209,27 @@ static void handleNotFound() {
 }
 
 static void startConfigServer() {
-  if (cfgServerStarted) return;
-  cfgServerStarted = true;
-  cfgServer.on("/", HTTP_GET, handleRoot);
-  cfgServer.on("/save", HTTP_POST, handleSave);
-  cfgServer.on("/mapgen", HTTP_GET, handleMapGen);
-  cfgServer.onNotFound(handleNotFound);
-  cfgServer.begin();
+  if (!cfgServerStarted) {
+    cfgServerStarted = true;
+    cfgServer.on("/", HTTP_GET, handleRoot);
+    cfgServer.on("/save", HTTP_POST, handleSave);
+    cfgServer.on("/mapgen", HTTP_GET, handleMapGen);
+    cfgServer.onNotFound(handleNotFound);
+  }
+  if (!cfgServerRunning) { cfgServer.begin(); cfgServerRunning = true; }
+  portalLastActivityMs = millis();
+}
+
+static void stopConfigServer() {
+  if (cfgServerRunning) { cfgServer.stop(); cfgServerRunning = false; }
+}
+
+static void beginMdns() {
+  if (!mdnsRunning) { MDNS.begin("aprs-map"); mdnsRunning = true; }
+}
+
+static void endMdns() {
+  if (mdnsRunning) { MDNS.end(); mdnsRunning = false; }
 }
 
 static void drawPortalScreen() {
@@ -266,7 +281,8 @@ static void runPortal() {
         WiFi.softAPdisconnect(true);
         WiFi.mode(WIFI_STA);
         portalApMode = false;
-        MDNS.begin("aprs-map");
+        stopConfigServer();   // v195N: runtime LAN portal stays OFF
+        endMdns();
         return;
       }
     }
@@ -287,14 +303,13 @@ static void wifiPhase(bool forcePortal) {
     uint32_t t0 = millis();
     while (millis() - t0 < 12000 && WiFi.status() != WL_CONNECTED) delay(100);
     if (WiFi.status() == WL_CONNECTED) {
-      startConfigServer();
-      MDNS.begin("aprs-map");
+      // v195N: no LAN portal during normal operation. BOOT 2 s
+      // starts it on demand (runtimePortalLoop, below setup()).
       return;
     }
     WiFi.disconnect();
   }
   runPortal();
-  startConfigServer();
 }
 
 // BOOT (GPIO0) held AT power-on puts the ESP32 into download mode and
@@ -367,25 +382,11 @@ static uint16_t* mapChunk = nullptr;   // 60-row map render chunk (38,400 B, v76
 static Aircraft acBack[MAX_AC];
 static volatile bool acFetchReq = false, acDataReady = false;
 static volatile bool acFetchBusy = false;   // v107: a fetch is in flight
-static volatile bool aisConnectReq = false;   // v108: AIS connect request
-static volatile bool aisPauseReq = false;     // v151N: fetch asks AIS to drop
-// v165N: Core 1 never touches the AIS socket directly any more.
-// The v164N panic backtrace ran loop -> sendAisSubscription ->
-// WiFiClientSecure::write -> stop -> mbedtls_ssl_free -> CORRUPT
-// HEAP assert: Core 1 writing/stopping the socket races this
-// task's connect/teardown churn on the same SSL object. Core 1
-// only raises these flags; the Core 0 task performs the ops.
-static volatile bool aisStopReq = false;
-static volatile bool aisSubSendReq = false;
-static volatile bool aisPingReq = false;
-static volatile bool aisPongReq = false;
-static uint8_t aisPongBuf[128];
-static volatile size_t aisPongLen = 0;
-static bool sendAisSubscription();            // fwd
-static bool wsSendFrame(uint8_t opcode, const uint8_t* data, size_t len);   // fwd
-static bool colourMapActive();                // v151N: defined at genColorActive
-static bool aisConnect();                     // v108: defined with the AIS code
-static void aisServiceSocketReqs();           // v165N: ditto
+static volatile bool aisSnapReq = false;   // v195N: AIS snapshot poll request
+static uint32_t aisLastSnapMs = 0;         // last snapshot poll attempt (loop)
+static uint32_t aisLastSnapOkMs = 0;       // last good snapshot poll
+static void fetchAisSnapshotDo();          // v195N: defined with the AIS code
+static bool colourMapActive();             // v151N: defined at genColorActive
 static SemaphoreHandle_t acMutex = nullptr, chunkMutex = nullptr;
 static void freeMapChunk() {
   if (chunkMutex) xSemaphoreTake(chunkMutex, portMAX_DELAY);
@@ -393,8 +394,10 @@ static void freeMapChunk() {
   if (chunkMutex) xSemaphoreGive(chunkMutex);
 }
 #define MAP_CHUNK_ROWS 60
+#define MAP_CHUNK_ROWS_BIG 120   // v185N: preferred chunk (2 pushes/frame); falls back to 60
+static int mapChunkCap = MAP_CHUNK_ROWS;   // rows the current mapChunk allocation holds
 static bool acFetchedOnce = false;
-#define AC_POLL_MS 60000
+#define AC_POLL_MS 30000   // v191N: 30 s polls while FLIGHT is shown
 static int acFailStreak = 0;              // v161N: failure backoff
 static uint32_t acIntervalMs = AC_POLL_MS;
 
@@ -449,42 +452,26 @@ static void tlsReserveRetake() {
   tlsReserveBytes = 0;
   Serial.println("tls reserve: FAILED");
 }
-static void wsInflateReleasePair();   // v143N: defined by wsInflate
-static void wsInflateReclaimPair();   // v143N
 static void fetchAircraftDo();
 static void fetchAircraft() {
   if (tlsReserve) { free(tlsReserve); tlsReserve = nullptr; }
   fetchAircraftDo();
   tlsReserveRetake();
 }
-static bool fetchAircraftInner() {
-  if (WiFi.status() != WL_CONNECTED) return false;
-  // v137: free the chunk for the handshake again (the v136 log
-  // proved the failure is an X509 cert-chain allocation inside
-  // mbedTLS - the handshake needs every KB it can get). The v134
-  // pin is replaced by the drawMap gate above: while acFetchBusy
-  // is set, drawMap leaves the chunk free and renders line-by-line,
-  // so nothing steals the headroom mid-handshake.
-  freeMapChunk();
-  // v151N: with AIS live (v149N), its TLS session buffers are the
-  // last big DMA consumer, and the ADS-B handshake now dies one
-  // stage deeper ('PK - Memory allocation failed'). In LINE mode
-  // only, ask aisLoop to drop the stream for this fetch and wait
-  // until it has (aisLoop owns the socket; it reconnects ~20 s
-  // later, gated on !acFetchBusy). Colour mode has the sea mask's
-  // 38 KB back in the pool and needs no pause.
-  if (!colourMapActive()) {
-    aisPauseReq = true;
-    uint32_t t0 = millis();
-    while (aisPauseReq && millis() - t0 < 2000) delay(5);
-  }
-  // v138 diag: exact heap state the handshake starts from
-  Serial.printf("ADS-B fetch start: free %u largest %u dmaFree %u dmaLargest %u reserveBytes %u\n",
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
-                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
-                (unsigned)tlsReserveBytes);
+// v194N (user request, S3 v23 port): two ADS-B sources. adsb.lol
+// is primary, adsb.fi (same per-aircraft fields; its array key is
+// "aircraft" instead of "ac") is the fallback - on 2026-11-21
+// adsb.lol spent the day rate-limiting (HTTP 429) and returning
+// 0 aircraft while adsb.fi served the same sky normally. The
+// source that worked is tried first next time; a source that
+// answers 0 aircraft is only believed after the other source
+// has had its say.
+static bool acPreferFi = false;
+
+// One source attempt: GET + parse into acBack. Returns the
+// aircraft count (>= 0) on an HTTP 200 with a usable body,
+// -1 on failure. Does not publish.
+static int fetchFromSource(bool fi) {
   WiFiClientSecure client;
   client.setInsecure();   // (this core's WiFiClientSecure has no setBufferSizes)
   HTTPClient http;
@@ -493,9 +480,11 @@ static bool fetchAircraftInner() {
   if (distNm < 10) distNm = 10;
   if (distNm > 250) distNm = 250;
   char url[128];
-  snprintf(url, sizeof(url), "https://api.adsb.lol/v2/lat/%.4f/lon/%.4f/dist/%d",
-           homeLat, homeLon, distNm);
-  if (!http.begin(client, url)) return false;
+  if (fi) snprintf(url, sizeof(url), "https://opendata.adsb.fi/api/v2/lat/%.4f/lon/%.4f/dist/%d",
+                   homeLat, homeLon, distNm);
+  else snprintf(url, sizeof(url), "https://api.adsb.lol/v2/lat/%.4f/lon/%.4f/dist/%d",
+                homeLat, homeLon, distNm);
+  if (!http.begin(client, url)) return -1;
   int code = http.GET();
   if (code < 0) {
     // v136: capture the BearSSL error (discriminates handshake
@@ -508,7 +497,7 @@ static bool fetchAircraftInner() {
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     http.end();
     delay(700);
-    if (!http.begin(client, url)) return false;
+    if (!http.begin(client, url)) return -1;
     code = http.GET();
     if (code < 0) {
       client.lastError(ebuf, sizeof(ebuf));
@@ -516,14 +505,15 @@ static bool fetchAircraftInner() {
     }
   }
   if (code != 200) {
-    Serial.printf("ADS-B http %d (largest heap %u)\n", code,
+    Serial.printf("ADS-B http %d (%s, largest heap %u)\n", code, fi ? "adsb.fi" : "adsb.lol",
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-    http.end(); return false;
+    http.end(); return -1;
   }
   String body = http.getString();
   http.end();
   int acPos = body.indexOf("\"ac\":");
-  if (acPos < 0) { Serial.printf("ADS-B bad body, len %u\n", (unsigned)body.length()); return false; }
+  if (acPos < 0) acPos = body.indexOf("\"aircraft\":");   // adsb.fi schema
+  if (acPos < 0) { Serial.printf("ADS-B bad body, len %u\n", (unsigned)body.length()); return -1; }
   int n = 0;
   int pos = acPos;
   while (n < MAX_AC) {
@@ -556,26 +546,64 @@ static bool fetchAircraftInner() {
     if (next < 0) break;
     pos = next;
   }
-  if (acMutex) xSemaphoreTake(acMutex, portMAX_DELAY);
-  memcpy(aircraft, acBack, sizeof(acBack));
-  acCount = n;
-  if (acMutex) xSemaphoreGive(acMutex);
-  acDataReady = true;
-  Serial.printf("aircraft: %d\n", n);
-  return true;
+  return n;
 }
 
-// v143N: the handshake was still starving with the pair held
-// (v142N log: dmaFree 47240 at fetch start, X509 alloc failed -
-// the handshake needs more TOTAL DMA room, not just a big block).
-// The AIS inflate pair (~39 KB of DMA) is not needed while no ship
-// message is being decompressed, so lend it to the handshake and
-// re-allocate it right after; wsInflate drops messages while the
-// pair is out (rare, and self-healing at the reclaim).
+static bool fetchAircraftInner() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  // v137: free the chunk for the handshake again (the v136 log
+  // proved the failure is an X509 cert-chain allocation inside
+  // mbedTLS - the handshake needs every KB it can get). The v134
+  // pin is replaced by the drawMap gate above: while acFetchBusy
+  // is set, drawMap leaves the chunk free and renders line-by-line,
+  // so nothing steals the headroom mid-handshake.
+  freeMapChunk();
+  // (The v151N AIS pause that used to sit here went with the
+  // stream in v195N - there is no second TLS session now.)
+  // v138 diag: exact heap state the handshake starts from
+  Serial.printf("ADS-B fetch start: free %u largest %u dmaFree %u dmaLargest %u reserveBytes %u\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+                (unsigned)tlsReserveBytes);
+  bool zeroSeen = false;
+  for (int t = 0; t < 2; t++) {
+    bool fi = (t == 0) ? acPreferFi : !acPreferFi;
+    int n = fetchFromSource(fi);
+    if (n > 0) {
+      acPreferFi = fi;
+      if (acMutex) xSemaphoreTake(acMutex, portMAX_DELAY);
+      memcpy(aircraft, acBack, sizeof(acBack));
+      acCount = n;
+      if (acMutex) xSemaphoreGive(acMutex);
+      acDataReady = true;
+      Serial.printf("aircraft: %d (%s)\n", n, fi ? "adsb.fi" : "adsb.lol");
+      return true;
+    }
+    if (n == 0) zeroSeen = true;   // answered, but an empty sky is only believed after the other source too
+    else if (t == 0) Serial.printf("ADS-B %s failed, trying the other source\n", fi ? "adsb.fi" : "adsb.lol");
+  }
+  if (zeroSeen) {
+    if (acMutex) xSemaphoreTake(acMutex, portMAX_DELAY);
+    acCount = 0;
+    if (acMutex) xSemaphoreGive(acMutex);
+    acDataReady = true;
+    Serial.printf("aircraft: 0 (both sources)\n");
+    return true;
+  }
+  return false;
+}
+// v195N: the AIS snapshot gets the same reserve treatment as an
+// ADS-B fetch - free the reserve for the handshake, retake after.
+static void fetchAisSnapshot() {
+  if (tlsReserve) { free(tlsReserve); tlsReserve = nullptr; }
+  fetchAisSnapshotDo();
+  tlsReserveRetake();
+}
+
 static void fetchAircraftDo() {
-  wsInflateReleasePair();
   bool ok = fetchAircraftInner();
-  wsInflateReclaimPair();
   // v161N: the endpoint is healthy (verified from the host) but
   // the device's connections are reset every cycle (NET_RECV_
   // FAILED) - the signature of per-IP rate limiting after a day
@@ -596,25 +624,20 @@ static void fetchAircraftDo() {
 static void acFetchTask(void* arg) {
   (void)arg;
   for (;;) {
-    aisServiceSocketReqs();   // v165N: AIS socket writes/stops live on this task
     if (acFetchReq && !tlsReserve) {
       // v170N reserve recovery: the reserve degrades with uptime
       // (57K -> 32K -> FAILED) as retakes lose to fragmentation,
-      // and FLIGHT then stays dead until a reboot. Before this
-      // fetch, drop the AIS stream - deleting its client truly
-      // frees the TLS buffers - and free the map chunk, then
-      // re-take on the temporarily roomier pool.
-      aisPauseReq = true;
-      uint32_t t0 = millis();
-      while (aisPauseReq && millis() - t0 < 2000) delay(5);
-      aisServiceSocketReqs();   // performs the pending destroy
+      // and FLIGHT then stays dead until a reboot. Free the map
+      // chunk and re-take on the temporarily roomier pool.
+      // (v195N: the AIS-stream drop that used to precede this
+      // went with the stream.)
       freeMapChunk();
       tlsReserveRetake();
       Serial.printf("tls reserve recovery: %s (%u bytes)\n",
                     tlsReserve ? "ok" : "FAILED", (unsigned)tlsReserveBytes);
     }
     if (acFetchReq) { acFetchReq = false; acFetchBusy = true; fetchAircraft(); acFetchBusy = false; }
-    if (aisConnectReq) { aisConnectReq = false; acFetchBusy = true; aisConnect(); acFetchBusy = false; }
+    if (aisSnapReq) { aisSnapReq = false; acFetchBusy = true; fetchAisSnapshot(); acFetchBusy = false; }
     vTaskDelay(pdMS_TO_TICKS(100));
   }
 }
@@ -661,7 +684,7 @@ static void ensureRoute(const char* fl) {
   r.ok = r.orig[0] && r.dest[0];
 }
 
-// ---------------- ships (AIS via aisstream.io) ----------------
+// ---------------- ships (AIS via Open Waters snapshot) ----------------
 // Live vessel positions streamed over a WebSocket (see the AIS engine
 // further down). ShipStaticData (name / destination / type) arrives
 // only occasionally, so those fields fill in whenever they turn up.
@@ -681,7 +704,6 @@ struct Ship {
 };
 static Ship ships[MAX_SHIPS];
 static uint32_t selShipMmsi = 0;   // ship centred / shown in the detail panel
-static bool aisOnline = false;
 
 static void trimSpaces(char* s) {
   int L = strlen(s);
@@ -869,7 +891,7 @@ static bool   detailOpen = false;
 // keeps its own centre/zoom. AIS shares the Flight screen's map.
 #define MODE_COUNT 3
 static const int MODE_MAP[MODE_COUNT] = {0, 1, 1};   // APRS, Flight, AIS
-static int    screenMode = 0;              // 0 = APRS, 1 = Flight, 2 = AIS
+static int    screenMode = 1;              // 0 = APRS, 1 = Flight, 2 = AIS (v189N: boot on FLIGHT, like S3 v22)
 static double modeCenterLat[MODE_COUNT] = {0, 0, 0}, modeCenterLon[MODE_COUNT] = {0, 0, 0};
 static int    modeZoom[MODE_COUNT] = {0, 0, 0};
 static bool   listOpen = false;
@@ -2062,8 +2084,8 @@ static void __attribute__((noinline)) mapGenBoot() {
     return;
   }
   Serial.println("MAPGEN: generating maps for the configured centre...");
-  cfgServer.stop();          // v5.16: free every heap byte for the
-  MDNS.end();                // TLS handshake (see mgGenerate)
+  stopConfigServer();        // v5.16: free every heap byte for the
+  endMdns();                 // TLS handshake (see mgGenerate)
   delay(100);
   bool genOk = mgGenerate();
   mgCkpt = 0;   // v8.6: only a hard reset leaves it set
@@ -2071,8 +2093,8 @@ static void __attribute__((noinline)) mapGenBoot() {
   mgTls.stop();
   if (!genOk) mgDumpFailed();   // v6.4: serial dump of the bad record
   mgFreeGenBuffers();   // hand the heap back to normal operation
-  cfgServer.begin();
-  MDNS.begin("aprs-map");
+  // v195N: the LAN portal is NOT restarted here - it stays off
+  // during normal operation until BOOT is held for 2 s.
   bool actOk = genOk && mgActivate();
   { Preferences p;   // v8.17: persist the outcome for the diag screen
     if (p.begin("aprsmap", false)) {
@@ -2129,8 +2151,9 @@ static void computeView() {
   // v171N: FOUR steps again (user request): x0.5 / x1.0 / x1.5 /
   // x2.0, driven by the [-] [+] buttons (the v117 two-step ZOOM
   // toggle is retired).
-  static const double APRS_SCALES[4] = {0.5, 1.0, 1.5, 2.0};
-  int li = zoomLevel; if (li < 0) li = 0; if (li > 3) li = 3;
+  // v186N: SIX steps (user request): x2.5 and x3.0 added.
+  static const double APRS_SCALES[6] = {0.5, 1.0, 1.5, 2.0, 2.5, 3.0};
+  int li = zoomLevel; if (li < 0) li = 0; if (li > 5) li = 5;
   double s = APRS_SCALES[li];
   vScale = s;
   vSrcW = 320.0 / s; if (vSrcW > w) vSrcW = w;
@@ -2168,7 +2191,7 @@ static bool geoToPx(double lat, double lon, int& px, int& py) {
 // Startup/reset zoom: the whole map fitted to the screen (level 0), so
 // the whole map is what you see first. Zoom in with [+] / station taps.
 static int maxZoomLevel() {
-  return 3;   // v171N: four steps (x0.5 .. x2.0)
+  return 5;   // v186N: six steps (x0.5 .. x3.0)
 }
 static int defaultZoomLevel() {
   return 0;   // v171N: every screen opens at x0.5 (user request)
@@ -2208,7 +2231,7 @@ static void emitLine(int y) {
   if (chunkRows == 0) chunkY0 = y;
   memcpy(mapChunk + (size_t)chunkRows * 320, rowPixBuf, 320 * 2);
   chunkRows++;
-  if (chunkRows == MAP_CHUNK_ROWS || y == 239) {
+  if (chunkRows == mapChunkCap || y == 239) {
     G->pushImage(0, chunkY0, 320, chunkRows, mapChunk);
     chunkRows = 0;
   }
@@ -2287,7 +2310,7 @@ static inline bool inkLineAt(int sx, int sy) {   // unthinned line eligibility
   if (!mapCoastAt(sx, sy)) return true;
   // v108: coast-CLASS ink far from the real sea is a border / river
   // line misclassified at generation time - inland water (irrigation
-  // ponds, rivers) puts 'sea' bits all over the plain, so
+  // irrigation ponds, rivers) puts 'sea' bits all over the plain, so
   // most plain borders came out coast-class and were drawn black.
   // Only ink actually touching the sea mask is a true coastline:
   // keep that black, draw the rest green. Render-side only.
@@ -2703,13 +2726,40 @@ static void drawMap() {
   // re-allocate the chunk - emitLine has a line-by-line fallback for
   // a null chunk, so the frame still renders, just slower, and the
   // handshake keeps both the escrow hole and the chunk's block.
-  if (!mapChunk && !acFetchBusy)
-    mapChunk = (uint16_t*)heap_caps_malloc(320 * MAP_CHUNK_ROWS * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  if (!mapChunk && !acFetchBusy) {
+    // v185N: prefer a 120-row chunk (2 pushes per frame instead of
+    // 4) to shorten the visible band sweep on tap redraws; fall
+    // back to the proven 60 rows when the DMA heap is fragmented.
+    mapChunk = (uint16_t*)heap_caps_malloc(320 * MAP_CHUNK_ROWS_BIG * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (mapChunk) mapChunkCap = MAP_CHUNK_ROWS_BIG;
+    else {
+      mapChunk = (uint16_t*)heap_caps_malloc(320 * MAP_CHUNK_ROWS * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+      mapChunkCap = MAP_CHUNK_ROWS;
+    }
+  }
   ensureSeaMask();
   computeView();
   vImgRows = (int)lround(vSrcH * vScale);
   vImgCols = (int)lround(vSrcW * vScale);
   bool smooth = (vScale > 1.0);
+  // v185N fast colour sampling (the S3 v5 lesson, user request -
+  // the "scroll" on tap redraws): the source X coordinate walks
+  // in 16.16 fixed point (one multiply per pixel) and the
+  // dim/sea factors become integer multiplies, replacing
+  // colorAt()'s per-pixel double divisions in drawMap. A full
+  // render took ~1.3 s in 60-row bands, which reads as the map
+  // scrolling away. colorAt() itself is unchanged for
+  // restoreMapRect / mapPixelAt (small areas). No per-column
+  // tables: DRAM headroom is only a few hundred bytes (the
+  // v184N link lesson), so everything stays in locals.
+  // Factors as x/256: MAP_DIM 0.65 -> 166, sea 0.42/0.68/0.85
+  // -> 108/174/218.
+  const uint16_t* imgPtr = (const uint16_t*)genColorPtr;
+  int32_t srcStepFp = 0, srcX0Fp = 0;
+  if (genColorActive) {
+    srcStepFp = (int32_t)(65536.0 / vScale + 0.5);
+    srcX0Fp = (int32_t)(vRectX0 * 65536.0 + 0.5);
+  }
   uint32_t t0 = millis();
   // v112: no frame-long startWrite transaction. Each chunk push is
   // a standalone pushImage (the v78 restoreMapRect pattern, which
@@ -2725,10 +2775,33 @@ static void drawMap() {
       continue;
     }
     if (smooth) {
-      if (genColorActive) {   // v128: stored colour image
+      if (genColorActive) {   // v185N: fast integer bilinear (was colorAt per pixel)
+        double srcYf = vRectY0 + iy / vScale;
+        int sy0 = (int)srcYf; if (sy0 < 0) sy0 = 0; if (sy0 >= MAP_H) sy0 = MAP_H - 1;
+        int sy1 = min(sy0 + 1, MAP_H - 1);
+        double fy = srcYf - floor(srcYf); if (fy < 0) fy = 0;
+        int fy8 = (int)(fy * 256.0);
+        const uint16_t* row0p = imgPtr + (size_t)sy0 * MAP_W;
+        const uint16_t* row1p = imgPtr + (size_t)sy1 * MAP_W;
         for (int x = 0; x < 320; x++) {
           int ix = x - vXOff;
-          rowPixBuf[x] = (ix < 0 || ix >= vImgCols) ? 0 : colorAt(ix, iy);
+          if (ix < 0 || ix >= vImgCols) { rowPixBuf[x] = 0; continue; }
+          int32_t fp = srcX0Fp + ix * srcStepFp;
+          int sx0 = fp >> 16; if (sx0 < 0) sx0 = 0; if (sx0 >= MAP_W) sx0 = MAP_W - 1;
+          int sx1 = sx0 + 1; if (sx1 >= MAP_W) sx1 = MAP_W - 1;
+          int fx8 = (fp >> 8) & 0xFF;
+          int r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
+          colorUnpack(row0p[sx0], r00, g00, b00);
+          colorUnpack(row0p[sx1], r10, g10, b10);
+          colorUnpack(row1p[sx0], r01, g01, b01);
+          colorUnpack(row1p[sx1], r11, g11, b11);
+          int rr = ((r00 + ((r10 - r00) * fx8 >> 8)) * (256 - fy8) + (r01 + ((r11 - r01) * fx8 >> 8)) * fy8) >> 8;
+          int gg = ((g00 + ((g10 - g00) * fx8 >> 8)) * (256 - fy8) + (g01 + ((g11 - g01) * fx8 >> 8)) * fy8) >> 8;
+          int bb = ((b00 + ((b10 - b00) * fx8 >> 8)) * (256 - fy8) + (b01 + ((b11 - b01) * fx8 >> 8)) * fy8) >> 8;
+          if (isSeaColor(rr, gg, bb))
+            rowPixBuf[x] = colorPack((rr * 108) >> 8, (gg * 174) >> 8, (bb * 218) >> 8);
+          else
+            rowPixBuf[x] = colorPack((rr * 166) >> 8, (gg * 166) >> 8, (bb * 166) >> 8);
         }
         emitLine(y);
         continue;
@@ -2757,10 +2830,29 @@ static void drawMap() {
       emitLine(y);
       continue;
     }
-    if (genColorActive) {   // v128: stored colour image
+    if (genColorActive) {   // v185N: fast integer box average (was colorAt per pixel)
+      int ys = (int)(vRectY0 + iy / vScale); if (ys < 0) ys = 0; if (ys >= MAP_H) ys = MAP_H - 1;
+      int ye = (int)(vRectY0 + (iy + 1) / vScale); if (ye <= ys) ye = ys + 1; if (ye > MAP_H) ye = MAP_H;
       for (int x = 0; x < 320; x++) {
         int ix = x - vXOff;
-        rowPixBuf[x] = (ix < 0 || ix >= vImgCols) ? 0 : colorAt(ix, iy);
+        if (ix < 0 || ix >= vImgCols) { rowPixBuf[x] = 0; continue; }
+        int32_t fp = srcX0Fp + ix * srcStepFp;
+        int xs = fp >> 16; if (xs < 0) xs = 0; if (xs >= MAP_W) xs = MAP_W - 1;
+        int xe = (fp + srcStepFp) >> 16; if (xe <= xs) xe = xs + 1; if (xe > MAP_W) xe = MAP_W;
+        long rs = 0, gs = 0, bs = 0; int cnt = 0;
+        for (int sy = ys; sy < ye; sy++) {
+          const uint16_t* rowp = imgPtr + (size_t)sy * MAP_W;
+          for (int sx = xs; sx < xe; sx++) {
+            int r, g, b;
+            colorUnpack(rowp[sx], r, g, b);
+            rs += r; gs += g; bs += b; cnt++;
+          }
+        }
+        int ar = (int)(rs / cnt), ag = (int)(gs / cnt), ab = (int)(bs / cnt);
+        if (isSeaColor(ar, ag, ab))
+          rowPixBuf[x] = colorPack((ar * 108) >> 8, (ag * 174) >> 8, (ab * 218) >> 8);
+        else
+          rowPixBuf[x] = colorPack((ar * 166) >> 8, (ag * 166) >> 8, (ab * 166) >> 8);
       }
       emitLine(y);
       continue;
@@ -2794,21 +2886,25 @@ static const char* aprsStateText();  // fwd
 
 static char lastBarLeft[32] = "", lastBarMid[48] = "";
 // v175N: bar layout - visible tabs pack from the left (a hidden
-// screen leaves no tab at all), LIST follows the last tab, the
-// status text follows LIST. drawBarF recomputes this every call;
-// the touch handler reads the same globals.
+// screen leaves no tab at all). drawBarF recomputes this every
+// call; the touch handler reads the same globals.
+// v185N: LIST moves to the top-right, beside [-] [+] (the S3 v7
+// layout, user request - it sat right next to the tabs and was
+// hit by mistake). The status text follows the tabs instead.
 static int barTabX[3] = {2, 48, 94};
 static const int barTabW[3] = {44, 44, 30};
-static int barListX = 126;
-static int barStatusX = 168;
+static int barListX = 226;
+static int barStatusX = 128;
 static void layoutBar() {
   int x = 2;
-  for (int i = 0; i < 3; i++) {
+  static const int ORDER[3] = {1, 2, 0};   // v189N: FLIGHT, AIS, APRS (like S3 v22)
+  for (int k = 0; k < 3; k++) {
+    int i = ORDER[k];
     if ((cfgScreens >> i) & 1) { barTabX[i] = x; x += barTabW[i] + 2; }
     else barTabX[i] = -1;
   }
-  barListX = x;
-  barStatusX = x + 38 + 6;
+  barListX = 226;
+  barStatusX = x + 2;
 }
 static void drawBarF(bool force, bool push) {
   layoutBar();
@@ -2818,7 +2914,6 @@ static void drawBarF(bool force, bool push) {
   else snprintf(scale, sizeof(scale), "x%.1f", vScale);
   if (screenMode == 0) snprintf(mid, sizeof(mid), "%s %s", aprsStateText(), scale);
   else if (screenMode == 1) snprintf(mid, sizeof(mid), "AC %d %s", acCount, scale);
-  else if (cfgAisKey.length() < 10) snprintf(mid, sizeof(mid), "SET AIS KEY %s", scale);
   else snprintf(mid, sizeof(mid), "SHIP %d %s", countShips(), scale);
   snprintf(leftKey, sizeof(leftKey), "%c", screenMode == 0 ? 'A' : (screenMode == 1 ? 'F' : 'S'));
   // No visible change -> leave the screen alone (user request: update
@@ -2830,7 +2925,7 @@ static void drawBarF(bool force, bool push) {
     // blanking and redrawing the whole bar (a visible blink on every
     // 5 s tick and every station update).
     strcpy(lastBarMid, mid);
-    G->fillRect(barStatusX - 2, 0, 268 - (barStatusX - 2), BAR_H, TFT_NAVY);   // status strip only (buttons live right of it)
+    G->fillRect(barStatusX - 2, 0, barListX - 2 - (barStatusX - 2), BAR_H, TFT_NAVY);   // v185N: status strip only (LIST + zoom buttons live right of it)
     G->setFont(&fonts::Font0);
     G->setTextColor(TFT_WHITE, TFT_NAVY);
     G->setCursor(barStatusX, 7);
@@ -2860,10 +2955,10 @@ static void drawBarF(bool force, bool push) {
     G->print(lb);
   }
   // v171N: [-] [+] are back at the TOP-RIGHT corner (user
-  // request, reversing the v119 move-left). The status text sits
-  // between LIST and the buttons. The corner's touch reads
-  // offset, so the hit boxes (in the touch handler) are wider
-  // than the drawn boxes.
+  // request, reversing the v119 move-left). v185N: LIST sits at
+  // their left and the status text between the tabs and LIST.
+  // The corner's touch reads offset, so the hit boxes (in the
+  // touch handler) are wider than the drawn boxes.
   G->setTextColor(TFT_WHITE, TFT_NAVY);
   G->setCursor(barStatusX, 7);
   G->print(mid);
@@ -2987,7 +3082,12 @@ static void drawStations() {
       G->drawCircle(px, py, sel ? 6 : 5, TFT_BLACK);
       G->fillCircle(px, py, 1, TFT_WHITE);
     }
-    G->setTextWrap(false);   // labels clip at the right edge; with wrap ON the tail reappears at the left edge
+    // v183N: setTextWrap(false) - with LGFX's default wrap ON, a label
+    // crossing the RIGHT edge wrapped its tail to the LEFT edge one
+    // line down (the user's "left-edge garbage": e.g. JA5MSG-10 at
+    // px289 showed its tail "SG-10" at x=0). Clip, never wrap.
+    G->setTextWrap(false);
+    // label with a full black halo so it reads on any map colour
     G->setFont(&fonts::Font0);
     G->setTextColor(TFT_BLACK);
     G->setCursor(px + 6, py - 5); G->print(stations[i].call);
@@ -3008,6 +3108,92 @@ static float snapAcTrack[MAX_AC];              // heading as drawn (v78)
 static char snapSelAcFlight[12] = "";          // selection as drawn (v78)
 static bool snapDetailIsAc = false;
 
+// ---------------- aircraft trails (v192N, ported from S3 v20) ----
+// A short history polyline behind each aircraft on the FLIGHT
+// screen, drawn length capped at ~56 px (about 1 cm on this
+// panel). One point per fetch, appended when the aircraft has
+// moved >= 250 m from the last stored point; 6 points = up to
+// ~3 min of history at the 30 s poll. Keyed by callsign (the
+// aircraft table is rebuilt every fetch, so indices are not
+// stable); slots are LRU-evicted. Same snapshot/repair pattern
+// as the APRS station trails (v184N).
+#define AC_TRAIL_SLOTS 24
+#define AC_TRAIL_PTS 6
+struct AcTrail {
+  char flight[12] = "";
+  uint8_t cnt = 0;
+  float lat[AC_TRAIL_PTS];
+  float lon[AC_TRAIL_PTS];
+  uint32_t lastMs = 0;
+};
+static AcTrail* acTrails = nullptr;   // heap: static DRAM is full on this build
+static bool acTrailsEnsure() {
+  if (acTrails) return true;
+  acTrails = (AcTrail*)heap_caps_calloc(AC_TRAIL_SLOTS, sizeof(AcTrail), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);   // v193N: INTERNAL alone can land in leftover IRAM and fault on byte access (proven on this build)
+  return acTrails != nullptr;
+}
+static int16_t snapAcTrailBox[MAX_AC][4];   // drawn trail bbox
+static int snapAcTrailCntD[MAX_AC];         // stored points as drawn
+static float snapAcTrailLat[MAX_AC], snapAcTrailLon[MAX_AC];   // newest stored point as drawn
+
+static AcTrail* acTrailOf(const char* flight, bool create) {
+  if (create && !acTrailsEnsure()) return nullptr;
+  if (!acTrails) return nullptr;
+  AcTrail* lru = nullptr; uint32_t lruMs = 0xFFFFFFFF;
+  for (int k = 0; k < AC_TRAIL_SLOTS; k++) {
+    if (acTrails[k].flight[0] && !strcmp(acTrails[k].flight, flight)) return &acTrails[k];
+    if (create) {
+      if (!acTrails[k].flight[0]) {
+        strncpy(acTrails[k].flight, flight, sizeof(acTrails[k].flight) - 1);
+        acTrails[k].flight[sizeof(acTrails[k].flight) - 1] = 0;
+        acTrails[k].cnt = 0;
+        return &acTrails[k];
+      }
+      if (acTrails[k].lastMs < lruMs) { lruMs = acTrails[k].lastMs; lru = &acTrails[k]; }
+    }
+  }
+  if (create && lru) {
+    strncpy(lru->flight, flight, sizeof(lru->flight) - 1);
+    lru->flight[sizeof(lru->flight) - 1] = 0;
+    lru->cnt = 0;
+    return lru;
+  }
+  return nullptr;
+}
+
+static bool acTrailStale(int i) {
+  if (!aircraft[i].flight[0]) return snapAcTrailCntD[i] > 0;
+  AcTrail* t = acTrailOf(aircraft[i].flight, false);
+  int cnt = t ? t->cnt : 0;
+  if (cnt != snapAcTrailCntD[i]) return true;
+  if (cnt > 0 && (t->lat[cnt - 1] != snapAcTrailLat[i] || t->lon[cnt - 1] != snapAcTrailLon[i])) return true;
+  return false;
+}
+
+static void acTrailsUpdate() {
+  uint32_t now = millis();
+  for (int i = 0; i < acCount; i++) {
+    if (!aircraft[i].flight[0]) continue;
+    AcTrail* t = acTrailOf(aircraft[i].flight, true);
+    if (!t) continue;
+    if (t->cnt > 0 && now - t->lastMs > 180000UL) t->cnt = 0;   // long gap: start fresh
+    if (t->cnt > 0) {
+      double dLat = (aircraft[i].lat - t->lat[t->cnt - 1]) * 111320.0;
+      double dLon = (aircraft[i].lon - t->lon[t->cnt - 1]) * 111320.0 * cos(aircraft[i].lat * DEG_TO_RAD);
+      if (dLat * dLat + dLon * dLon < 250.0 * 250.0) { t->lastMs = now; continue; }
+    }
+    if (t->cnt >= AC_TRAIL_PTS) {
+      memmove(&t->lat[0], &t->lat[1], sizeof(float) * (AC_TRAIL_PTS - 1));
+      memmove(&t->lon[0], &t->lon[1], sizeof(float) * (AC_TRAIL_PTS - 1));
+      t->cnt = AC_TRAIL_PTS - 1;
+    }
+    t->lat[t->cnt] = (float)aircraft[i].lat;
+    t->lon[t->cnt] = (float)aircraft[i].lon;
+    t->cnt++;
+    t->lastMs = now;
+  }
+}
+
 static void drawAircraft() {
   int px, py;
   for (int i = 0; i < acCount; i++) {
@@ -3020,13 +3206,42 @@ static void drawAircraft() {
     // triangle rotates with the track, so track must match too.
     if (skipUnchanged && snapAcPx[i] == px && snapAcPy[i] == py &&
         !strcmp(snapAcFlight[i], aircraft[i].flight) &&
-        snapAcTrack[i] == aircraft[i].track && sel == selBefore)
+        snapAcTrack[i] == aircraft[i].track && sel == selBefore &&
+        !acTrailStale(i))   // v192N: trail grew -> redraw
       continue;
     snapAcPx[i] = px; snapAcPy[i] = py;
     strncpy(snapAcFlight[i], aircraft[i].flight, sizeof(snapAcFlight[i]) - 1);
     snapAcFlight[i][sizeof(snapAcFlight[i]) - 1] = 0;
     snapAcTrack[i] = aircraft[i].track;
-    uint16_t col = sel ? TFT_YELLOW : TFT_ORANGE;   // v172N: APRS orange (user request)
+    uint16_t col = sel ? TFT_YELLOW : TFT_GREEN;   // v188N: bright green (unified with S3 v13; was APRS orange)
+    // v192N: history trail behind the aircraft, drawn length
+    // capped at ~56 px (about 1 cm); the current position is the
+    // final point, stored points are walked newest -> oldest.
+    {
+      AcTrail* t = aircraft[i].flight[0] ? acTrailOf(aircraft[i].flight, false) : nullptr;
+      int tcnt = t ? t->cnt : 0;
+      snapAcTrailCntD[i] = tcnt;
+      if (tcnt > 0) { snapAcTrailLat[i] = t->lat[tcnt - 1]; snapAcTrailLon[i] = t->lon[tcnt - 1]; }
+      int bx0 = px, by0 = py, bx1 = px, by1 = py;
+      if (tcnt > 0) {
+        int cx = px, cy = py; float budget = 56.0f;
+        for (int k = tcnt - 1; k >= 0 && budget > 0; k--) {
+          int qx, qy;
+          if (!geoToPx(t->lat[k], t->lon[k], qx, qy)) break;
+          float dx = (float)(qx - cx), dy = (float)(qy - cy);
+          float seg = sqrtf(dx * dx + dy * dy);
+          if (seg < 1.0f) continue;
+          int ex = qx, ey = qy;
+          if (seg > budget) { ex = cx + (int)(dx * budget / seg); ey = cy + (int)(dy * budget / seg); }
+          G->drawLine(cx, cy, ex, ey, col);
+          if (ex < bx0) bx0 = ex; if (ex > bx1) bx1 = ex;
+          if (ey < by0) by0 = ey; if (ey > by1) by1 = ey;
+          budget -= seg; cx = qx; cy = qy;
+        }
+      }
+      snapAcTrailBox[i][0] = bx0; snapAcTrailBox[i][1] = by0;
+      snapAcTrailBox[i][2] = bx1; snapAcTrailBox[i][3] = by1;
+    }
     // small triangle pointing along the track, cyan like a radar plot
     float r = aircraft[i].track * (float)DEG_TO_RAD;
     float sn = sinf(r), cs = cosf(r);
@@ -3036,7 +3251,7 @@ static void drawAircraft() {
     int rx = bx - (int)(5 * cs),  ry = by - (int)(5 * sn);
     G->fillTriangle(nx, ny, lx, ly, rx, ry, col);
     G->fillCircle(px, py, 1, TFT_WHITE);
-    G->setTextWrap(false);   // clip at the right edge, never wrap to the left
+    G->setTextWrap(false);   // v183N: clip at the right edge, never wrap to the left
     G->setFont(&fonts::Font0);
     G->setTextColor(TFT_BLACK);
     G->setCursor(px + 7, py - 5); G->print(aircraft[i].flight);
@@ -3089,7 +3304,7 @@ static void drawShips() {
     snapShipUnder[i] = underway;
     strncpy(snapShipName[i], label, sizeof(snapShipName[i]) - 1);
     snapShipName[i][sizeof(snapShipName[i]) - 1] = 0;
-    uint16_t col = sel ? TFT_YELLOW : TFT_ORANGE;   // v172N: APRS orange (user request)
+    uint16_t col = sel ? TFT_YELLOW : TFT_CYAN;   // v188N: cyan (unified with S3 v13; was APRS orange)
     if (underway) {
       // triangle pointing along the course over ground
       float r = ships[i].cog * (float)DEG_TO_RAD;
@@ -3105,7 +3320,7 @@ static void drawShips() {
       G->drawRect(px - 4, py - 4, 9, 9, TFT_BLACK);
     }
     G->fillCircle(px, py, 1, TFT_WHITE);
-    G->setTextWrap(false);   // clip at the right edge, never wrap to the left
+    G->setTextWrap(false);   // v183N: clip at the right edge, never wrap to the left
     G->setFont(&fonts::Font0);
     G->setTextColor(TFT_BLACK);
     G->setCursor(px + 7, py - 5); G->print(label);
@@ -3209,7 +3424,7 @@ static void drawAcDetail() {
   G->setTextColor(TFT_RED, 0x1082);
   G->setFont(&fonts::Font2);
   G->setCursor(288, 34); G->print("X");
-  G->setTextColor(TFT_ORANGE, 0x1082);   // v172N
+  G->setTextColor(TFT_GREEN, 0x1082);   // v188N: match the marker colour
   G->setCursor(16, 34);
   G->print(a.flight);
   G->setFont(&fonts::Font0);
@@ -3248,7 +3463,7 @@ static void drawShipDetail() {
   G->setTextColor(TFT_RED, 0x1082);
   G->setFont(&fonts::Font2);
   G->setCursor(288, 34); G->print("X");
-  G->setTextColor(TFT_ORANGE, 0x1082);   // v172N
+  G->setTextColor(TFT_CYAN, 0x1082);   // v188N: match the marker colour
   G->setCursor(16, 34);
   char title[28];
   if (s->name[0]) strncpy(title, s->name, sizeof(title) - 1);
@@ -3417,10 +3632,18 @@ static void repairMovedObjects() {
                 geoToPx(aircraft[i].lat, aircraft[i].lon, px, py) &&
                 py >= BAR_H + 4 && px == snapAcPx[i] && py == snapAcPy[i] &&
                 snapAcTrack[i] == aircraft[i].track;   // v78: rotated triangle is not "same"
-    if (same) continue;
+    // v192N: a trail that changed must be repainted even when
+    // the marker itself is unchanged.
+    bool trailStale = snapAcTrailCntD[i] > 0 &&
+        (!(i < acCount) || acTrailStale(i));
+    if (same && !trailStale) continue;
     int w = (int)strlen(snapAcFlight[i]) * 6 + 16;
     repairErased = true;
-    restoreMapRect(snapAcPx[i] - 13, snapAcPy[i] - 13, snapAcPx[i] + w, snapAcPy[i] + 13);
+    if (!same)
+      restoreMapRect(snapAcPx[i] - 13, snapAcPy[i] - 13, snapAcPx[i] + w, snapAcPy[i] + 13);
+    if (snapAcTrailCntD[i] > 0)
+      restoreMapRect(snapAcTrailBox[i][0] - 2, snapAcTrailBox[i][1] - 2,
+                     snapAcTrailBox[i][2] + 2, snapAcTrailBox[i][3] + 2);
   }
   for (int i = 0; i < MAX_SHIPS; i++) {
     if (snapShipPx[i] < 0) continue;
@@ -3573,6 +3796,7 @@ static void redraw() {
   bool viewChanged = centerLat != lastViewLat || centerLon != lastViewLon
                   || zoomLevel != lastViewZoom || curMap != lastViewMap;
   bool mapRedrawn = false;
+  bool barRepair = false;   // v187N: tap ring overlapped the bar
   repairErased = false;
   if (mapDirty || viewChanged) {
     if (chunkMutex) xSemaphoreTake(chunkMutex, portMAX_DELAY);
@@ -3597,6 +3821,12 @@ static void redraw() {
       restoreMapRect(tapX - 12, tapY - 12, tapX + 12, tapY + 12);
       markerRepair = false;
       repairErased = true;   // the tap ring may have clipped a marker
+      // v187N: restoreMapRect only repaints the map area (y >=
+      // BAR_H), so a ring drawn over the bar itself - a tap on
+      // [+] / [-] / a tab / LIST - was never erased and stayed as
+      // a yellow ghost on the button (user report). Force a full
+      // bar repaint below when the ring touched the bar.
+      if (tapY < BAR_H + 12) barRepair = true;
     }
     // v173N: left-edge cleanup (user report: label fragments
     // sometimes remain at the left edge, on APRS and on AIS).
@@ -3616,7 +3846,7 @@ static void redraw() {
   // must be repainted; on a marker-only update the bar is untouched
   // on screen, so leave it to drawBarF's own change check instead of
   // forcing a full-bar blink on every update.
-  if (mapRedrawn) drawBarF(true, false);
+  if (mapRedrawn || barRepair) drawBarF(true, false);
   else drawBarF(false, false);
   drawHomeMarker();
   if (screenMode == 0) drawStations();
@@ -4162,497 +4392,143 @@ static void aprsLoop() {
   }
 }
 
-// ---------------- AIS stream (aisstream.io) ----------------
-// One persistent WebSocket; the subscription names the Flight/AIS map
-// area, so every ship received belongs on that map. Position reports
-// arrive every few seconds per ship; static data (name / destination /
-// type) only now and then. Reconnect is handled by the library.
-static bool aisSubConfirmed = false;
-static uint32_t aisLastSubMs = 0;
-static bool wsSendFrame(uint8_t opcode, const uint8_t* data, size_t len);   // fwd
-
-static bool sendAisSubscription() {
-  // Bounds of MAP_LIST[1] (the Flight/AIS map), as [lat, lon] pairs.
-  char sub[320];
-  snprintf(sub, sizeof(sub),
-    "{\"APIKey\":\"%s\",\"BoundingBoxes\":[[[%.4f,%.4f],[%.4f,%.4f]]],"
-    "\"FilterMessageTypes\":[\"PositionReport\",\"ShipStaticData\"]}",
-    cfgAisKey.c_str(), MAP_LIST[1].south, MAP_LIST[1].west,
-    MAP_LIST[1].north, MAP_LIST[1].east);
-  aisLastSubMs = millis();
-  return wsSendFrame(0x1, (const uint8_t*)sub, strlen(sub));
-}
-
-static void parseAis(const String& msg) {
-  if (msg.indexOf("\"SubscriptionConfirmation\"") >= 0) {
-    aisSubConfirmed = true;
-    Serial.println("AIS subscription confirmed");
+// ---------------- AIS ships (Open Waters snapshot) ----------------
+// v195N: the aisstream WebSocket stream is GONE (user decision:
+// the snapshot alone is sufficient, and it needs no API key). The
+// whole stream stack - socket, WebSocket framing, subscription,
+// parseAis, the inflate pair - was removed, along with the
+// portal's AIS key field and the NVS key setting.
+static void fetchAisSnapshotDo() {
+  // v195N (user request): second AIS source, mirroring the ADS-B
+  // dual source of v23. aisstream's coverage has gaps in some areas
+  // (connected + subscribed, yet zero ships
+  // for hours while a local receiver heard several). Open Waters
+  // (aiscast) aggregates AISHub + aisstream + other networks and
+  // serves a snapshot over plain HTTPS, no key needed; verified
+  // live from the host (dozens of vessels, most of them via AISHub).
+  // v195N: snapshot promoted to primary. v195N (user decision):
+  // the stream is removed - this poll, every 60 s while the AIS
+  // screen is shown, is the ONLY AIS source. Runs on the Core 0
+  // task; the map chunk is freed first for handshake headroom,
+  // like an ADS-B fetch.
+  if (WiFi.status() != WL_CONNECTED) return;
+  freeMapChunk();
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setTimeout(12000);
+  char url[192];
+  snprintf(url, sizeof(url),
+           "https://ais.openwaters.io/v1/vessels?bbox=%.4f,%.4f,%.4f,%.4f&kind=vessel",
+           MAP_LIST[1].south, MAP_LIST[1].west, MAP_LIST[1].north, MAP_LIST[1].east);
+  if (!http.begin(client, url)) return;
+  http.addHeader("User-Agent", "APRSMap-ESP32/1.0");
+  // v195N diag: http -1 on v27 - separate DNS / heap / TLS causes
+  // before changing anything else (same pattern as fetchFromSource).
+  {
+    IPAddress ip;
+    bool dnsOk = WiFi.hostByName("ais.openwaters.io", ip);
+    Serial.printf("AIS snapshot start: dns %s (%s) free %u largest %u dmaLargest %u\n",
+                  dnsOk ? "ok" : "FAIL", dnsOk ? ip.toString().c_str() : "-",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+  }
+  int code = http.GET();
+  if (code < 0) {
+    char ebuf[80];
+    client.lastError(ebuf, sizeof(ebuf));
+    Serial.printf("AIS snapshot http %d ssl: %s\n", code, ebuf);
+    http.end();
+    delay(700);
+    if (!http.begin(client, url)) return;
+    http.addHeader("User-Agent", "APRSMap-ESP32/1.0");
+    code = http.GET();
+    if (code < 0) {
+      client.lastError(ebuf, sizeof(ebuf));
+      Serial.printf("AIS snapshot retry http %d ssl: %s\n", code, ebuf);
+    }
+  }
+  if (code != 200) {
+    Serial.printf("AIS snapshot http %d\n", code);
+    http.end();
     return;
   }
-  int mk = msg.indexOf("\"MMSI\":");
-  if (mk < 0) return;
-  uint32_t mmsi = (uint32_t)strtoul(msg.c_str() + mk + 7, nullptr, 10);
-  if (!mmsi) return;
-  int len = (int)msg.length();
-  if (msg.indexOf("\"PositionReport\"") >= 0) {
-    int seg = msg.indexOf("\"PositionReport\":{");
-    if (seg < 0) return;
-    double la, lo;
-    bool okPos = jsonNumField(msg, "\"Latitude\":", seg, len, la) &&
-                 jsonNumField(msg, "\"Longitude\":", seg, len, lo);
-    if (!okPos) {   // fall back to the MetaData position
-      okPos = jsonNumField(msg, "\"latitude\":", 0, len, la) &&
-              jsonNumField(msg, "\"longitude\":", 0, len, lo);
+  String body = http.getString();
+  http.end();
+  aisLastSnapOkMs = millis();
+  time_t nowT = time(nullptr);
+  bool timeOk = nowT > 1700000000;
+  int total = 0, added = 0;
+  int blen = (int)body.length();
+  int pos = 0;
+  while (pos < blen) {
+    int c = body.indexOf("\"coordinates\":[", pos);
+    if (c < 0) break;
+    const char* cp = body.c_str() + c + 15;
+    double lo = strtod(cp, nullptr);
+    const char* comma = strchr(cp, ',');
+    if (!comma) break;
+    double la = strtod(comma + 1, nullptr);
+    int m = body.indexOf("\"mmsi\":", c);
+    if (m < 0) break;
+    int next = body.indexOf("\"coordinates\":[", c + 15);
+    int segEnd = next >= 0 ? next : blen;
+    uint32_t mmsi = (uint32_t)strtoul(body.c_str() + m + 7, nullptr, 10);
+    pos = m + 7;
+    if (!mmsi) continue;
+    // Age from "seen" (UTC ISO8601): snapshot entries age out on
+    // the same 30 min rule as stream ships.
+    uint32_t ageSec = 0;
+    if (timeOk) {
+      int sk = body.indexOf("\"seen\":\"", m);
+      if (sk >= 0 && sk < segEnd) {
+        int yy, mo, dd, hh, mi, ss;
+        if (sscanf(body.c_str() + sk + 8, "%d-%d-%dT%d:%d:%d",
+                   &yy, &mo, &dd, &hh, &mi, &ss) == 6) {
+          struct tm tmv = {};
+          tmv.tm_year = yy - 1900; tmv.tm_mon = mo - 1; tmv.tm_mday = dd;
+          tmv.tm_hour = hh; tmv.tm_min = mi; tmv.tm_sec = ss;
+          time_t seenT = mktime(&tmv);   // TZ is UTC (configTime(0,0,...))
+          if (seenT > 0 && nowT >= seenT) ageSec = (uint32_t)(nowT - seenT);
+        }
+      }
     }
-    if (!okPos) return;
+    if (ageSec > 1800) continue;
     Ship* s = findShip(mmsi, true);
-    if (!s) return;
+    if (!s) continue;
     bool isNew = !s->used || !s->hasPos;
     s->used = true; s->hasPos = true; s->mmsi = mmsi;
     s->lat = la; s->lon = lo;
     double v;
-    if (jsonNumField(msg, "\"Sog\":", seg, len, v)) s->sog = (v <= 102.2) ? (float)v : 0;
-    if (jsonNumField(msg, "\"Cog\":", seg, len, v)) s->cog = (float)v;
-    if (jsonNumField(msg, "\"NavigationalStatus\":", seg, len, v)) s->navStatus = (int)v;
-    char nm[28];
-    if (jsonStrField(msg, "\"ShipName\":\"", 0, len, nm, sizeof(nm))) {
-      trimSpaces(nm);
-      if (nm[0]) { strncpy(s->name, nm, sizeof(s->name) - 1); s->name[sizeof(s->name) - 1] = 0; }
-    }
-    s->lastMs = millis();
-    stationsDirty = true;
-    if (isNew) Serial.printf("AIS ship: %s (%lu) total %d\n",
-                             s->name[0] ? s->name : "?", (unsigned long)mmsi, countShips());
-  } else if (msg.indexOf("\"ShipStaticData\"") >= 0) {
-    Ship* s = findShip(mmsi, true);
-    if (!s) return;
-    s->used = true; s->mmsi = mmsi;
+    if (jsonNumField(body, "\"sog\":", m, segEnd, v)) s->sog = (v <= 102.2) ? (float)v : 0;
+    if (jsonNumField(body, "\"cog\":", m, segEnd, v)) s->cog = (float)v;
+    if (jsonNumField(body, "\"nav_status\":", m, segEnd, v)) s->navStatus = (int)v;
+    if (jsonNumField(body, "\"type\":", m, segEnd, v)) s->type = (int)v;
     char buf[28];
-    if (jsonStrField(msg, "\"Name\":\"", 0, len, buf, sizeof(buf))) {
+    if (jsonStrField(body, "\"name\":\"", m, segEnd, buf, sizeof(buf))) {
       trimSpaces(buf);
       if (buf[0]) { strncpy(s->name, buf, sizeof(s->name) - 1); s->name[sizeof(s->name) - 1] = 0; }
     }
-    if (jsonStrField(msg, "\"Destination\":\"", 0, len, buf, sizeof(buf))) {
+    if (jsonStrField(body, "\"destination\":\"", m, segEnd, buf, sizeof(buf))) {
       trimSpaces(buf);
-      strncpy(s->dest, buf, sizeof(s->dest) - 1); s->dest[sizeof(s->dest) - 1] = 0;
-    }
-    double v;
-    if (jsonNumField(msg, "\"Type\":", 0, len, v)) s->type = (int)v;
-    if (s->hasPos) { s->lastMs = millis(); stationsDirty = true; }
-  }
-}
-
-// ---- hand-rolled WebSocket client with permessage-deflate --------
-// aisstream silently ignores subscriptions from clients that do not
-// negotiate compression (only a deflate-capable test client ever
-// received data, incl. the SubscriptionConfirmation). The WebSockets
-// library cannot negotiate permessage-deflate, so the protocol runs
-// here directly on WiFiClientSecure, with miniz/tinfl inflating. The
-// streaming inflater keeps its dictionary between messages, so the
-// server's context takeover works (validated on a host build with
-// python-generated takeover streams before this was written).
-static WiFiClientSecure* aisSock = nullptr;   // v170N: heap object
-// v170N: stop() alone does NOT release the TLS transform buffers
-// (the v151N pause freed ~nothing - the fetch-start prints proved
-// it). Deleting the object does. Creation/destruction happen only
-// on the Core 0 task (v165N discipline); Core 1 reads only while
-// aisSockUp, which is set after creation and cleared before any
-// destroy request.
-static void aisSockDestroy() {
-  if (aisSock) { aisSock->stop(); delete aisSock; aisSock = nullptr; }
-}
-static bool aisSockNew() {
-  aisSockDestroy();
-  aisSock = new WiFiClientSecure();
-  return aisSock != nullptr;
-}
-static bool aisSockUp = false;
-static uint32_t aisNextTryMs = 0;
-static uint32_t aisLastRxMs = 0;
-static bool aisDeflate = false;
-static String wsBuf;              // received bytes not yet framed
-static String wsMsg;              // payload of the message being assembled
-static bool wsMsgCompressed = false;
-static bool wsMsgStarted = false;
-
-static lgfx_tinfl_decompressor* inflState = nullptr;
-static lgfx_mz_uint8* inflDict = nullptr;
-static size_t inflDictPos = 0;
-static volatile bool inflateReleased = false;   // v143N: pair lent out
-static volatile bool inflateInUse = false;      // v143N: Core 1 inside wsInflate
-
-static void wsInflateReset() {
-  if (inflState) { lgfx_tinfl_init(inflState); inflDictPos = 0; }
-}
-
-// Inflate one permessage-deflate message (its sync-flush tail was
-// stripped on the wire; it is appended back here). The decompressor
-// and its dictionary persist across messages (context takeover).
-static bool wsInflatePrealloc();   // v133: defined below, used in setup
-static bool wsInflateBody(const uint8_t* in, size_t inLen, String& out);
-static bool wsInflate(const uint8_t* in, size_t inLen, String& out) {
-  if (inflateReleased) return false;   // v143N: pair is lent to a handshake
-  if (!inflState || !inflDict) {
-    freeMapChunk();   // make room first
-    // v133: the ADS-B escrow (40 KB) is also handed back - with it
-    // held, the pair below could not be allocated in the colour
-    // mode heap layout and every ship message was dropped SILENTLY
-    // (connect + subscription worked, zero ships ever stored).
-    // The fetch wrapper re-takes the escrow after its next fetch.
-    if (tlsReserve) { free(tlsReserve); tlsReserve = nullptr; }
-    // v109: DRAM only - the decompressor byte-accesses both buffers
-    // v144N: dict FIRST - it needs a 32 KB contiguous DMA block;
-    // taking the small state first can split the only hole that
-    // fits it (v143N: reclaim after a handshake failed with
-    // 'AIS inflate: no mem (largest 40948)').
-    if (!inflDict)
-      inflDict = (lgfx_mz_uint8*)heap_caps_malloc(TINFL_LZ_DICT_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (!inflState)
-      inflState = (lgfx_tinfl_decompressor*)heap_caps_malloc(sizeof(lgfx_tinfl_decompressor), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (!inflState || !inflDict) {
-      // v129: free whichever half succeeded. The old code kept a
-      // lone state pointer, so the NEXT message skipped allocation
-      // and ran the decompressor with a NULL dictionary - a store
-      // to address 0 inside tinfl (the user's StoreProhibited
-      // panic, EXCVADDR 0). The colour mode's different heap layout
-      // (no sea-mask block) is what made the 32 KB dict fail now.
-      if (inflState) { free(inflState); inflState = nullptr; }
-      if (inflDict) { free(inflDict); inflDict = nullptr; }
-      static uint32_t lastNoMemLogMs = 0;   // v133: never fail silently again
-      if (millis() - lastNoMemLogMs > 10000) {
-        lastNoMemLogMs = millis();
-        Serial.printf("AIS inflate: no mem (largest %u)\n",
-                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+      if (strncmp(buf, "\\u003e", 6) == 0) {   // ">JP ..." port prefix
+        memmove(buf + 1, buf + 6, strlen(buf + 6) + 1);
+        buf[0] = '>';
       }
-      return false;
+      if (buf[0]) { strncpy(s->dest, buf, sizeof(s->dest) - 1); s->dest[sizeof(s->dest) - 1] = 0; }
     }
-    lgfx_tinfl_init(inflState);
-    inflDictPos = 0;
-  }
-  // v143N: mark the pair in use so the Core 0 releaser waits for
-  // this decompress to finish before freeing it; the re-check
-  // catches a release that landed during the allocation above.
-  inflateInUse = true;
-  if (inflateReleased || !inflState || !inflDict) { inflateInUse = false; return false; }
-  bool ok = wsInflateBody(in, inLen, out);
-  inflateInUse = false;
-  return ok;
-}
-
-// v133: allocate the inflate pair once at boot, from the freshest
-// heap, instead of lazily at the first ship message.
-static bool wsInflatePrealloc() {
-  if (!inflDict)   // v144N: dict first (see wsInflate)
-    inflDict = (lgfx_mz_uint8*)heap_caps_malloc(TINFL_LZ_DICT_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-  if (!inflState)
-    inflState = (lgfx_tinfl_decompressor*)heap_caps_malloc(sizeof(lgfx_tinfl_decompressor), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-  if (!inflState || !inflDict) {
-    if (inflState) { free(inflState); inflState = nullptr; }
-    if (inflDict) { free(inflDict); inflDict = nullptr; }
-    return false;
-  }
-  lgfx_tinfl_init(inflState);
-  inflDictPos = 0;
-  return true;
-}
-
-// v143N: lend the pair to a TLS handshake (Core 0) and take it
-// back. The releaser waits out any in-flight decompress on Core 1
-// (bounded, tinfl takes ms); wsInflate drops messages meanwhile.
-static void wsInflateReleasePair() {
-  inflateReleased = true;
-  uint32_t t0 = millis();
-  while (inflateInUse && millis() - t0 < 500) delay(1);
-  if (inflState) { free(inflState); inflState = nullptr; }
-  if (inflDict) { free(inflDict); inflDict = nullptr; }
-  inflDictPos = 0;
-}
-static void wsInflateReclaimPair() {
-  // v149N: no re-allocation - deflate is not negotiated, so the
-  // pair stays unallocated for good (wsInflate's lazy path remains
-  // as a fallback if a compressed frame ever shows up anyway).
-  inflateReleased = false;
-}
-
-static bool wsInflateBody(const uint8_t* in, size_t inLen, String& out) {
-  static const lgfx_mz_uint8 tail[4] = {0x00, 0x00, 0xFF, 0xFF};
-  size_t off = 0;
-  int iter = 0;
-  for (;;) {
-    const lgfx_mz_uint8* chunk;
-    size_t chunkLen;
-    if (off < inLen) { chunk = in + off; chunkLen = inLen - off; }
-    else if (off < inLen + 4) { chunk = tail; chunkLen = 4 - (off - inLen); }
-    else break;
-    size_t inSize = chunkLen;
-    size_t outSize = TINFL_LZ_DICT_SIZE - inflDictPos;
-    lgfx_mz_uint8* outNext = inflDict + inflDictPos;
-    lgfx_tinfl_status st = lgfx_tinfl_decompress(inflState, chunk, &inSize, inflDict, outNext, &outSize,
-                                       TINFL_FLAG_HAS_MORE_INPUT);
-    off += inSize;
-    if (outSize) {
-      out.concat((const char*)outNext, (unsigned int)outSize);
-      inflDictPos = (inflDictPos + outSize) & (TINFL_LZ_DICT_SIZE - 1);
-      if (out.length() > 16384) return false;
+    s->lastMs = millis() - ageSec * 1000UL;
+    if (isNew) {
+      added++;
+      Serial.printf("AIS ship (snapshot): %s (%lu)\n",
+                    s->name[0] ? s->name : "?", (unsigned long)mmsi);
     }
-    if (st == TINFL_STATUS_FAILED || st == TINFL_STATUS_BAD_PARAM) { wsInflateReset(); return false; }
-    if (off >= inLen + 4 && outSize == 0) break;   // flush fully consumed
-    if (inSize == 0 && outSize == 0) break;        // at a block boundary
-    if (++iter > 10000) return false;
+    total++;
+    stationsDirty = true;
   }
-  return true;
+  Serial.printf("AIS snapshot (Open Waters): %d ships, %d new\n", total, added);
 }
-
-static bool wsSendFrame(uint8_t opcode, const uint8_t* data, size_t len) {
-  if (!aisSockUp || !aisSock) return false;   // v170N: null guard
-  uint8_t hdr[14];
-  int h = 0;
-  hdr[h++] = 0x80 | (opcode & 0x0F);
-  uint8_t maskKey[4];
-  for (int i = 0; i < 4; i++) maskKey[i] = (uint8_t)esp_random();
-  if (len < 126) { hdr[h++] = 0x80 | (uint8_t)len; }
-  else if (len < 65536) { hdr[h++] = 0x80 | 126; hdr[h++] = (uint8_t)((len >> 8) & 0xFF); hdr[h++] = (uint8_t)(len & 0xFF); }
-  else return false;
-  memcpy(hdr + h, maskKey, 4); h += 4;
-  if (aisSock->write(hdr, h) != (size_t)h) return false;
-  uint8_t buf[256];
-  size_t sent = 0;
-  while (sent < len) {
-    size_t n = len - sent; if (n > sizeof(buf)) n = sizeof(buf);
-    for (size_t i = 0; i < n; i++) buf[i] = data[sent + i] ^ maskKey[(sent + i) & 3];
-    if (aisSock->write(buf, n) != n) return false;
-    sent += n;
-  }
-  return true;
-}
-
-static void wsMessageDone() {
-  String plain;
-  const String* msgp = &wsMsg;
-  if (wsMsgCompressed) {
-    if (!wsInflate((const uint8_t*)wsMsg.c_str(), wsMsg.length(), plain)) {
-      wsMsg = "";
-      return;
-    }
-    msgp = &plain;
-  }
-  parseAis(*msgp);
-  wsMsg = "";
-}
-
-// Parse and dispatch every complete frame currently in wsBuf.
-static void wsProcess() {
-  for (;;) {
-    if (wsBuf.length() < 2) return;
-    const uint8_t* b = (const uint8_t*)wsBuf.c_str();
-    bool fin = (b[0] & 0x80) != 0;
-    bool rsv1 = (b[0] & 0x40) != 0;
-    uint8_t op = b[0] & 0x0F;
-    bool masked = (b[1] & 0x80) != 0;
-    uint64_t len = b[1] & 0x7F;
-    int hdrLen = 2;
-    if (len == 126) {
-      if (wsBuf.length() < 4) return;
-      len = ((uint64_t)b[2] << 8) | b[3]; hdrLen = 4;
-    } else if (len == 127) {
-      if (wsBuf.length() < 10) return;
-      len = 0; for (int i = 0; i < 8; i++) len = (len << 8) | b[2 + i];
-      hdrLen = 10;
-    }
-    int maskOfs = hdrLen;
-    if (masked) hdrLen += 4;
-    if (len > 65536) { aisStopReq = true; return; }   // stream desync (v165N: stop via the task)
-    if ((uint64_t)wsBuf.length() < (uint64_t)hdrLen + len) return;   // incomplete: wait
-    String payload;
-    payload.reserve((unsigned int)len + 1);
-    const uint8_t* p = b + hdrLen;
-    if (masked) {
-      const uint8_t* mk = b + maskOfs;
-      for (uint64_t i = 0; i < len; i++) payload += (char)(p[i] ^ mk[i & 3]);
-    } else {
-      for (uint64_t i = 0; i < len; i++) payload += (char)p[i];
-    }
-    wsBuf.remove(0, (unsigned int)(hdrLen + (size_t)len));
-    if (op == 0x9) {   // v165N: the pong is written by the Core 0 task
-      size_t pl = payload.length(); if (pl > sizeof(aisPongBuf)) pl = sizeof(aisPongBuf);
-      memcpy(aisPongBuf, payload.c_str(), pl); aisPongLen = pl; aisPongReq = true;
-      continue;
-    }
-    if (op == 0xA) continue;
-    if (op == 0x8) { aisStopReq = true; return; }
-    if (op == 0x1 || op == 0x2) { wsMsg = payload; wsMsgCompressed = rsv1; wsMsgStarted = true; }
-    else if (op == 0x0 && wsMsgStarted) { wsMsg += payload; }
-    else continue;
-    if (fin && wsMsgStarted) { wsMsgStarted = false; wsMessageDone(); }
-  }
-}
-
-static const char WS_B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-static void makeWsKey(char* out) {   // Sec-WebSocket-Key: base64 of 16 random bytes
-  uint8_t r[16];
-  for (int i = 0; i < 16; i++) r[i] = (uint8_t)esp_random();
-  int o = 0;
-  for (int i = 0; i < 16; i += 3) {
-    int n = min(3, 16 - i);
-    uint32_t v = ((uint32_t)r[i] << 16) | (n > 1 ? ((uint32_t)r[i + 1] << 8) : 0) | (n > 2 ? r[i + 2] : 0);
-    out[o++] = WS_B64[(v >> 18) & 63];
-    out[o++] = WS_B64[(v >> 12) & 63];
-    out[o++] = n > 1 ? WS_B64[(v >> 6) & 63] : '=';
-    out[o++] = n > 2 ? WS_B64[v & 63] : '=';
-  }
-  out[o] = 0;
-}
-
-static bool aisConnectDo();   // v134: defined below
-// v165N: every AIS socket write/stop Core 1 used to perform
-// inline, serviced here on the socket-owning Core 0 task.
-static void aisServiceSocketReqs() {
-  if (aisStopReq) { aisStopReq = false; aisSockDestroy(); }   // v170N: delete, not stop
-  if (aisSubSendReq) { aisSubSendReq = false; if (aisSock && aisSock->connected()) sendAisSubscription(); }
-  if (aisPingReq) { aisPingReq = false; if (aisSock && aisSock->connected()) wsSendFrame(0x9, nullptr, 0); }
-  if (aisPongReq) { aisPongReq = false; if (aisSock && aisSock->connected()) wsSendFrame(0xA, aisPongBuf, aisPongLen); }
-}
-
-static bool aisUseReserve = false;   // v166N
-static int aisNoResFails = 0;
-static bool aisConnect() {
-  // v166N: the AIS handshake is the smaller of the two, so let
-  // it run WITHOUT the reserve first - the 57 KB hole then stays
-  // intact for the ADS-B fetch (in v165N this connect's session
-  // buffers shrank the reserve to 32 KB and the fetch died at
-  // X509 with ~76 KB total; the v143N pass data point is ~93 KB).
-  // Two consecutive no-reserve failures switch back to freeing
-  // the reserve (the pre-v166N behaviour) for good.
-  if (tlsReserveBytes >= TLS_RESERVE_BYTES) { aisUseReserve = false; aisNoResFails = 0; }   // v170N
-  bool useRes = aisUseReserve;
-  if (useRes && tlsReserve) { free(tlsReserve); tlsReserve = nullptr; }
-  wsInflateReleasePair();
-  bool ok = aisConnectDo();
-  wsInflateReclaimPair();
-  if (useRes) tlsReserveRetake();
-  if (!ok && !useRes && ++aisNoResFails >= 2) {
-    aisUseReserve = true;
-    Serial.println("AIS: no-reserve connects failed, will use the reserve from now on");
-  }
-  return ok;
-}
-static bool aisConnectDo() {
-  freeMapChunk();   // v137: handshake headroom (drawMap gates on acFetchBusy)
-  Serial.printf("AIS connect start: dmaFree %u dmaLargest %u\n",
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
-                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
-  if (!aisSockNew()) { Serial.println("AIS: client alloc failed"); return false; }
-  aisSock->setInsecure();
-  aisSock->setTimeout(10);
-  if (!aisSock->connect("stream.aisstream.io", 443)) {
-    char ebuf[80];
-    aisSock->lastError(ebuf, sizeof(ebuf));
-    Serial.printf("AIS connect failed: %s\n", ebuf);
-    return false;
-  }
-  char key[28];
-  makeWsKey(key);
-  String req;
-  req.reserve(384);
-  req += "GET /v0/stream HTTP/1.1\r\n";
-  req += "Host: stream.aisstream.io\r\n";
-  req += "Upgrade: websocket\r\n";
-  req += "Connection: Upgrade\r\n";
-  req += "Sec-WebSocket-Key: "; req += key; req += "\r\n";
-  req += "Sec-WebSocket-Version: 13\r\n";
-  // v149N: permessage-deflate is NOT offered any more. The 39 KB
-  // inflate pair cannot coexist with the line-mode sea mask plus
-  // the live TLS session in the DMA pool (reclaim AND lazy alloc
-  // both failed: 'AIS inflate: no mem'), and AIS messages are
-  // small - plain JSON frames cost a little bandwidth and need
-  // no decompression buffer at all.
-  req += "User-Agent: APRSMap-ESP32\r\n\r\n";
-  aisSock->print(req);
-  String resp;
-  uint32_t t0 = millis();
-  while (millis() - t0 < 10000 && !resp.endsWith("\r\n\r\n")) {
-    while (aisSock->available()) {
-      resp += (char)aisSock->read();
-      if (resp.length() > 4096) break;
-    }
-    if (!aisSock->connected() && !aisSock->available()) break;
-    delay(2);
-  }
-  if (resp.indexOf(" 101") < 0) {
-    Serial.printf("AIS upgrade failed, resp len %u: %.80s\n",
-                  (unsigned)resp.length(), resp.c_str());
-    aisSock->stop();
-    return false;
-  }
-  aisDeflate = resp.indexOf("permessage-deflate") >= 0;
-  aisSockUp = true;
-  aisOnline = true;
-  aisSubConfirmed = false;
-  aisLastRxMs = millis();
-  wsBuf = ""; wsMsg = ""; wsMsgStarted = false;
-  wsInflateReset();
-  sendAisSubscription();
-  Serial.println("AIS connected");
-  return true;
-}
-
-static void aisLoop() {
-  if (aisPauseReq) {   // v151N: drop the stream for an ADS-B fetch
-    if (aisSockUp) {
-      aisStopReq = true; aisSockUp = false; aisOnline = false; aisSubConfirmed = false;
-      aisNextTryMs = millis() + 20000;
-      Serial.println("AIS paused for ADS-B fetch (line mode)");
-    }
-    aisPauseReq = false;
-  }
-  if (cfgAisKey.length() < 10) return;   // no key set: AIS screen stays empty
-  if (WiFi.status() != WL_CONNECTED) {
-    if (aisSockUp) { aisStopReq = true; aisSockUp = false; aisOnline = false; }
-    return;
-  }
-  uint32_t now = millis();
-  if (!aisSockUp) {
-    // v108: the connect (TLS handshake + up-to-10 s upgrade wait)
-    // runs on the Core 0 task - inline it froze touch for seconds
-    // per attempt, retrying every 15 s while the stream was down.
-    // v164N: the first connect waits for the first ADS-B fetch
-    // (or 30 s) - the fetch needs the reserve hole intact, and
-    // this connect is what fragments it.
-    if (!aisConnectReq && !acFetchBusy && now >= aisNextTryMs
-        && (acFetchedOnce || now > 30000)) {
-      aisConnectReq = true;
-      aisNextTryMs = now + 15000;
-    }
-  } else if (!aisSock || !aisSock->connected()) {
-    aisSockUp = false; aisOnline = false; aisSubConfirmed = false;
-    aisNextTryMs = now + 5000;
-    Serial.println("AIS disconnected");
-  } else {
-    int guard = 4096;
-    while (aisSock && aisSock->available() && guard-- > 0) {
-      int c = aisSock->read();
-      if (c < 0) break;
-      wsBuf += (char)c;
-      aisLastRxMs = now;
-      if (wsBuf.length() > 16384) { aisStopReq = true; aisSockUp = false; aisOnline = false; break; }
-    }
-    if (aisSockUp) wsProcess();
-    if (aisSockUp && now - aisLastRxMs > 120000) {
-      aisStopReq = true; aisSockUp = false; aisOnline = false;
-      aisNextTryMs = now + 5000;
-    }
-    // If the confirmation never comes back, resend the subscription
-    // (the server treats a resend as a harmless replacement).
-    if (aisSockUp && !aisSubConfirmed && now - aisLastSubMs > 10000)
-      aisSubSendReq = true;   // v165N: sent by the Core 0 task
-    static uint32_t lastPingMs = 0;
-    if (aisSockUp && now - lastPingMs > 30000) {
-      lastPingMs = now;
-      aisPingReq = true;   // v165N: keepalive ping, sent by the Core 0 task
-    }
-  }
-}
-
 // ---------------- touch ----------------
 static uint32_t lastTouchMs = 0;
 
@@ -4673,6 +4549,8 @@ static void switchMode(int m) {
   // v116: centre and zoom are SHARED by all screens (one map, one
   // view) - switching tabs changes only the objects drawn.
   screenMode = m;
+  if (m == 1) { acFetchReq = true; acFetchedOnce = true; lastAcFetchMs = millis(); }   // v190N: fetch immediately on arrival
+  if (m == 2) { aisSnapReq = true; }   // v195N: snapshot poll immediately on arrival
   curMap = MODE_MAP[m];
   selected = -1;
   selAcFlight[0] = 0;
@@ -4754,7 +4632,7 @@ static void handleTouch(int x, int y) {
     if (barTabX[0] >= 0 && x >= barTabX[0] && x < barTabX[0] + barTabW[0]) switchMode(0);
     else if (barTabX[1] >= 0 && x >= barTabX[1] && x < barTabX[1] + barTabW[1]) switchMode(1);
     else if (barTabX[2] >= 0 && x >= barTabX[2] && x < barTabX[2] + barTabW[2]) switchMode(2);
-    else if (x >= barListX && x < barListX + 39) { listOpen = true; listPage = 0; }
+    else if (x >= barListX && x < 258) { listOpen = true; listPage = 0; }   // v185N: capped at 258 - the widened [-] hit box keeps its left edge
     else if (x >= 258 && x < 291) { if (zoomLevel > 0) zoomLevel--; clampCenter(); }              // v171N: [-]
     else if (x >= 292) { if (zoomLevel < maxZoomLevel()) zoomLevel++; clampCenter(); }            // v171N: [+]
     else acted = false;
@@ -4941,6 +4819,84 @@ static void touchLoop() {
   handleTouch(mx, my);
 }
 
+// ---- v196N: on-demand AP portal (BOOT long-press) ----------------
+// Normal operation runs with the config server and mDNS stopped.
+// Holding BOOT (GPIO0) for 2 s starts the portal and shows this
+// screen; reception keeps running behind it, touch is ignored
+// while it is up. BOOT 2 s again closes it. v196N: the portal
+// runs as our own access point, exactly like the first-time
+// setup - the v195N LAN-mode portal never reached the phone -
+// and the 5-min idle auto-off is REMOVED (it kept expiring
+// before the phone got in). Saving or a map remake reboots
+// as before.
+static void drawRuntimePortalScreen() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setFont(&fonts::Font2);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setCursor(10, 12);
+  tft.print("SETUP PORTAL ON");
+  tft.setFont(&fonts::Font0);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  // v196N: AP mode, same as the first-time setup screen.
+  tft.setCursor(10, 48);  tft.print("1. Connect phone Wi-Fi to:");
+  tft.setCursor(22, 64);  tft.print("APRSMap-Setup");
+  tft.setCursor(10, 84);  tft.print("2. Open in browser:");
+  tft.setCursor(22, 100); tft.print("http://192.168.4.1");
+  tft.setCursor(10, 120); tft.print("(setup page may open by itself)");
+  tft.setCursor(10, 146); tft.print("Hold BOOT 2s: close portal");
+  tft.setCursor(10, 162); tft.print("Stays on (no auto off)");
+}
+
+static void startRuntimePortal() {
+  // v196N: run the portal as our own access point, exactly
+  // like the first-time setup. AP_STA keeps the station
+  // connection (and reception) alive alongside the AP.
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("APRSMap-Setup");
+  dnsServer.start(53, "*", WiFi.softAPIP());
+  portalApMode = true;
+  startConfigServer();
+  beginMdns();
+  runtimePortalActive = true;
+  drawRuntimePortalScreen();
+  Serial.println("setup portal: ON (AP 'APRSMap-Setup', http://192.168.4.1)");
+}
+
+static void stopRuntimePortal() {
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  portalApMode = false;
+  stopConfigServer();
+  endMdns();
+  runtimePortalActive = false;
+  if (WiFi.status() != WL_CONNECTED)
+    WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());   // STA may not survive the mode switch
+  fullRedraw = true;
+  Serial.println("setup portal: OFF");
+}
+
+static void runtimePortalLoop() {
+  static uint32_t bootLowStartMs = 0;
+  static bool bootHandled = false;
+  uint32_t now = millis();
+  if (digitalRead(0) == LOW) {
+    if (!bootLowStartMs) bootLowStartMs = now;
+    if (!bootHandled && now - bootLowStartMs >= 2000) {
+      bootHandled = true;
+      if (runtimePortalActive) stopRuntimePortal();
+      else startRuntimePortal();
+    }
+  } else {
+    bootLowStartMs = 0;
+    bootHandled = false;
+  }
+  // v196N: no idle auto-off - stays on until BOOT 2 s closes
+  // it. The WiFi-drop stop is gone too - in AP mode the portal
+  // is exactly what fixes a broken STA connection, so it must
+  // survive one.
+}
+
 // ---------------- setup / loop ----------------
 void setup() {
   Serial.begin(115200);
@@ -4973,7 +4929,7 @@ void setup() {
   tft.setFont(&fonts::Font2);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setCursor(10, 10);
-  tft.print("APRS Map Viewer 028 v184N");
+  tft.print("APRS Map Viewer 028 v196N");
   // v77 diagnostic: show WHY the previous boot ended, on the splash
   // itself and on serial. The user saw occasional reboots on station
   // taps with NOTHING on the serial port; a panic or watchdog would
@@ -5041,9 +4997,12 @@ void setup() {
   if (forcePortal) loadSettings(true);
   // v175N: if the startup screen is hidden by the portal's screen
   // selection, open on the first visible screen instead.
-  if (!((cfgScreens >> screenMode) & 1))
-    for (int i = 0; i < MODE_COUNT; i++)
-      if ((cfgScreens >> i) & 1) { screenMode = i; break; }
+  // v189N: "first visible" follows the tab order FLIGHT, AIS, APRS.
+  if (!((cfgScreens >> screenMode) & 1)) {
+    static const int ORDER[3] = {1, 2, 0};
+    for (int k = 0; k < MODE_COUNT; k++)
+      if ((cfgScreens >> ORDER[k]) & 1) { screenMode = ORDER[k]; break; }
+  }
   curMap = MODE_MAP[screenMode];
   wifiPhase(forcePortal);
 
@@ -5067,7 +5026,7 @@ void setup() {
   chunkMutex = xSemaphoreCreateMutex();
   tlsReserveRetake();   // v130, v162N guarded
   Serial.printf("tls reserve: %s\n", tlsReserve ? "ok" : "FAILED");
-  Serial.println("AIS: plain stream (no deflate, no inflate buffer)");   // v149N
+  Serial.println("AIS: Open Waters snapshot (no stream, no key)");   // v195N
   xTaskCreatePinnedToCore(acFetchTask, "acFetch", 24576, nullptr, 1, nullptr, 0);
   redraw();
 }
@@ -5075,17 +5034,27 @@ void setup() {
 static uint32_t lastBarMs = 0, lastPurgeMs = 0, lastSdRetryMs = 0, lastStationRedrawMs = 0;
 static uint32_t lastMobileDrawMs = 0, lastMobileCheckMs = 0;
 void loop() {
-  if (cfgServerStarted) cfgServer.handleClient();   // LAN reconfigure page
+  if (cfgServerRunning) cfgServer.handleClient();   // v195N: only while a portal is up
+  if (runtimePortalActive) dnsServer.processNextRequest();   // v196N: captive DNS for the AP portal
+  runtimePortalLoop();   // v195N: BOOT 2 s toggles the portal
   aprsLoop();
-  aisLoop();
+  if (runtimePortalActive) { delay(10); return; }   // portal screen stays up; reception continues
   touchLoop();
   uint32_t now = millis();
-  if ((!acFetchedOnce || now - lastAcFetchMs > acIntervalMs) && WiFi.status() == WL_CONNECTED) {
+  if (screenMode == 1 && (!acFetchedOnce || now - lastAcFetchMs > acIntervalMs) && WiFi.status() == WL_CONNECTED) {   // v190N: fetch only while FLIGHT is shown
     lastAcFetchMs = now;
     acFetchedOnce = true;
     acFetchReq = true;   // v104: fetched on Core 0, touch stays live
   }
-  if (acDataReady) { acDataReady = false; stationsDirty = true; }
+  // v195N: AIS ships come only from the Open Waters snapshot -
+  // poll every 60 s while the AIS screen is shown (S3 v27).
+  if (screenMode == 2 && WiFi.status() == WL_CONNECTED) {
+    if (now - aisLastSnapMs >= 60000) {
+      aisLastSnapMs = now;
+      aisSnapReq = true;   // fetched on Core 0, touch stays live
+    }
+  }
+  if (acDataReady) { acDataReady = false; acTrailsUpdate(); stationsDirty = true; }   // v192N: trail points per fetch
   // NTP clock for the persisted station timestamps
   if (!ntpStarted && WiFi.status() == WL_CONNECTED) {
     configTime(0, 0, "pool.ntp.org", "ntp.nict.jp");
